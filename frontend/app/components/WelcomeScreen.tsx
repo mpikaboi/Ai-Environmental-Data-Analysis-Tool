@@ -1,0 +1,248 @@
+"use client";
+
+type AuthMode = "signin" | "signup";
+
+const features = [
+  {
+    glyph: "▤",
+    title: "Bring your data",
+    text: "Upload assay tables, survey files, KML and reports. Everything stays in your private library.",
+  },
+  {
+    glyph: "✳",
+    title: "Ask the AI Geologist",
+    text: "Ask questions in plain language and follow up on the answers. Charts come from your own data.",
+  },
+  {
+    glyph: "◎",
+    title: "Calculate and map",
+    text: "Run engineering formulas, convert between WGS 84 and Arc 1950, and plot results on a 3D globe.",
+  },
+  {
+    glyph: "▧",
+    title: "Reports you can check",
+    text: "Calculated statistics are kept apart from AI interpretation, so every figure traces to its source.",
+  },
+];
+
+export function WelcomeScreen({ onStart }: { onStart: (mode: AuthMode) => void }) {
+  return (
+    <main
+      style={{
+        minHeight: "100dvh",
+        position: "relative",
+        display: "grid",
+        gridTemplateRows: "auto 1fr auto",
+        color: "#eef6f8",
+        backgroundColor: "#05131c",
+        backgroundImage: [
+          "linear-gradient(180deg, rgba(5,17,26,0.55) 0%, rgba(5,17,26,0.82) 70%, #05111a 100%)",
+          "url(/welcome/welcome-network-teal.jpg)",
+        ].join(", "),
+        backgroundSize: "cover",
+        backgroundPosition: "center",
+        overflow: "hidden",
+      }}
+    >
+      <style>{`
+        @keyframes welcome-rise {
+          from { opacity: 0; transform: translateY(14px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+        .welcome-rise { animation: welcome-rise 0.7s ease-out both; }
+        .welcome-rise-2 { animation: welcome-rise 0.7s 0.12s ease-out both; }
+        .welcome-rise-3 { animation: welcome-rise 0.7s 0.24s ease-out both; }
+        .welcome-rise-4 { animation: welcome-rise 0.7s 0.36s ease-out both; }
+        @media (prefers-reduced-motion: reduce) {
+          .welcome-rise, .welcome-rise-2, .welcome-rise-3, .welcome-rise-4 { animation: none; }
+        }
+      `}</style>
+
+      {/* TOP BAR: login and sign-up sit in the top-right corner */}
+      <header
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 16,
+          padding: "20px 32px",
+          flexWrap: "wrap",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <div className="geo-brand-mark">
+            <span>G</span>
+            <i />
+          </div>
+          <div className="geo-brand-copy">
+            <strong>GeoAnalysis</strong>
+            <small>GEOLOGICAL INTELLIGENCE</small>
+          </div>
+        </div>
+
+        <nav aria-label="Account" style={{ display: "flex", gap: 10 }}>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => onStart("signin")}
+            style={{ padding: "9px 18px" }}
+          >
+            Log in
+          </button>
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => onStart("signup")}
+            style={{ padding: "9px 18px" }}
+          >
+            Sign up
+          </button>
+        </nav>
+      </header>
+
+      {/* HERO */}
+      <section
+        style={{
+          display: "grid",
+          alignContent: "center",
+          justifyItems: "center",
+          textAlign: "center",
+          padding: "24px 24px 8px",
+          gap: 20,
+        }}
+      >
+        <span
+          className="welcome-rise"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "6px 14px",
+            borderRadius: 999,
+            border: "1px solid rgba(101,214,195,0.35)",
+            background: "rgba(101,214,195,0.08)",
+            color: "var(--accent-text, #65d6c3)",
+            fontSize: 11,
+            letterSpacing: 2,
+          }}
+        >
+          <i style={{ width: 6, height: 6, borderRadius: "50%", background: "#65d6c3" }} />
+          WELCOME TO GEOANALYSIS
+        </span>
+
+        <h1
+          className="welcome-rise-2"
+          style={{
+            margin: 0,
+            fontSize: "clamp(30px, 4.6vw, 54px)",
+            lineHeight: 1.08,
+            letterSpacing: "-0.03em",
+            fontWeight: 700,
+            maxWidth: 820,
+          }}
+        >
+          Turn raw geological data into answers you can act on
+        </h1>
+
+        <p
+          className="welcome-rise-3"
+          style={{
+            margin: 0,
+            maxWidth: 640,
+            fontSize: 16,
+            lineHeight: 1.7,
+            color: "rgba(238,246,248,0.78)",
+          }}
+        >
+          Upload your assays, surveys and reports. Ask questions in plain language, calculate
+          and plot results on the globe, and produce reports ready for professional review.
+        </p>
+
+        <div
+          className="welcome-rise-4"
+          style={{ display: "flex", gap: 12, flexWrap: "wrap", justifyContent: "center", marginTop: 4 }}
+        >
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => onStart("signup")}
+            style={{ padding: "13px 26px", fontSize: 14 }}
+          >
+            Get started
+          </button>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => onStart("signin")}
+            style={{ padding: "13px 26px", fontSize: 14 }}
+          >
+            I already have an account
+          </button>
+        </div>
+
+        {/* FEATURES */}
+        <div
+          style={{
+            width: "min(960px, 100%)",
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+            gap: 14,
+            marginTop: 28,
+            textAlign: "left",
+          }}
+        >
+          {features.map((feature, index) => (
+            <article
+              key={feature.title}
+              className={index === 0 ? "welcome-rise-2" : index === 1 ? "welcome-rise-3" : index === 2 ? "welcome-rise-4" : "welcome-rise-4"}
+              style={{
+                padding: 18,
+                borderRadius: 14,
+                border: "1px solid rgba(101,214,195,0.18)",
+                background: "rgba(8,24,32,0.72)",
+                backdropFilter: "blur(6px)",
+                display: "grid",
+                gap: 8,
+              }}
+            >
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 34,
+                  height: 34,
+                  display: "grid",
+                  placeItems: "center",
+                  borderRadius: 9,
+                  background: "rgba(101,214,195,0.14)",
+                  color: "#65d6c3",
+                  fontSize: 16,
+                }}
+              >
+                {feature.glyph}
+              </span>
+              <strong style={{ fontSize: 14 }}>{feature.title}</strong>
+              <span style={{ fontSize: 12, lineHeight: 1.6, color: "rgba(238,246,248,0.7)" }}>
+                {feature.text}
+              </span>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <footer
+        style={{
+          padding: "18px 32px",
+          fontSize: 11,
+          color: "rgba(238,246,248,0.5)",
+          display: "flex",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 8,
+        }}
+      >
+        <span>© 2026 GeoAnalysis</span>
+        <span>Built for exploration, understanding and discovery.</span>
+      </footer>
+    </main>
+  );
+}

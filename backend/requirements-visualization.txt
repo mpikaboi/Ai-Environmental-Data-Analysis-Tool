@@ -1,0 +1,16 @@
+# Core data and chart generation
+pandas>=2.2,<3.0
+numpy>=1.26,<3.0
+matplotlib>=3.8,<4.0
+seaborn>=0.13,<1.0
+
+# Excel workbook support
+openpyxl>=3.1,<4.0
+xlrd>=2.0,<3.0
+
+# Scientific/statistical tools for the next analysis modules
+scipy>=1.11,<2.0
+statsmodels>=0.14,<1.0
+
+# FastAPI multipart upload support (may already be installed)
+python-multipart>=0.0.9

@@ -1,0 +1,7 @@
+# Add with the other imports in your existing main.py:
+from visualization_routes import router as visualization_router
+
+# Add immediately after your existing app = FastAPI(...) declaration:
+app.include_router(visualization_router)
+
+# Do not create a second FastAPI app. Keep your existing middleware and routes.
