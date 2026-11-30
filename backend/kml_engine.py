@@ -1,4 +1,4 @@
-"""KML and KMZ parsing: GeoJSON output, geodesic measurements and attribute stats.
+﻿"""KML and KMZ parsing: GeoJSON output, geodesic measurements and attribute stats.
 
 Lengths and areas use the WGS84 ellipsoid via pyproj, so they are accurate for
 regional tenements and survey lines. Altitude values are read and then ignored.
@@ -17,7 +17,7 @@ try:  # safer XML parsing if defusedxml is installed (recommended)
 except ImportError:  # pragma: no cover
     import xml.etree.ElementTree as ET
 
-MAX_BYTES = 20 * 1024 * 1024
+MAX_BYTES = 30 * 1024 * 1024
 MAX_FEATURES = 5000
 PREVIEW_ROWS = 50
 _GEOD = Geod(ellps="WGS84")
@@ -196,7 +196,7 @@ def _attribute_stats(rows: list[dict[str, str]]) -> dict[str, Any]:
 
 def analyze_kml(content: bytes, filename: str = "upload.kml") -> dict[str, Any]:
     if len(content) > MAX_BYTES:
-        raise ValueError("The file is larger than 20 MB.")
+        raise ValueError("The file is larger than 30 MB.")
 
     xml_bytes = _read_kml_bytes(content, filename)
     try:
@@ -291,7 +291,7 @@ def summarize_text(result: dict[str, Any]) -> str:
         lines.append(f"Total line length: {result['total_line_length_m'] / 1000:.3f} km")
     if result["total_polygon_area_m2"]:
         area = result["total_polygon_area_m2"]
-        lines.append(f"Total polygon area: {area / 10000:.2f} ha ({area / 1e6:.4f} km²)")
+        lines.append(f"Total polygon area: {area / 10000:.2f} ha ({area / 1e6:.4f} kmÂ²)")
     if result["bbox"]:
         w, s, e, n = result["bbox"]
         lines.append(f"Bounding box: lon {w:.5f} to {e:.5f}, lat {s:.5f} to {n:.5f}")
@@ -314,3 +314,4 @@ def summarize_for_ai(content: bytes, filename: str) -> str:
         table = pd.DataFrame(preview).to_csv(index=False)
         text += f"\n\nAttribute table (first {len(preview)} rows):\n{table}"
     return text
+

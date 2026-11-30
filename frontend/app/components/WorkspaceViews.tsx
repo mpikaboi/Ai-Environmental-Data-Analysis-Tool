@@ -14,7 +14,6 @@ import {
   listFiles,
   listProjects,
   parseTasks,
-  setTaskDone,
   type ConversationSummary,
   type StoredFile,
 } from "../../lib/db";
@@ -30,6 +29,8 @@ import {
   useLoad,
 } from "./viewKit";
 import { ReportsView } from "./ReportsView";
+import { ReportHierarchy } from "./ReportHierarchy";
+import { clearTask, reopenTask } from "../../lib/rollups";
 import { FileViewer } from "./FileViewer";
 import { FileActionsMenu } from "./FileActionsMenu";
 
@@ -229,6 +230,7 @@ function ProjectsView({
   const [actionError, setActionError] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [newTask, setNewTask] = useState("");
+  const [clearingId, setClearingId] = useState("");
 
   const taskCount = parseTasks(tasksText).length;
 
@@ -430,12 +432,16 @@ function ProjectsView({
                             <input
                               type="checkbox"
                               checked={task.done}
-                              onChange={() =>
-                                attempt(
-                                  () => setTaskDone(task.id, !task.done),
+                              disabled={clearingId === task.id}
+                              onChange={async () => {
+                                // Ticking writes the task sub report from the approved chat summaries.
+                                setClearingId(task.id);
+                                await attempt(
+                                  () => (task.done ? reopenTask(task.id) : clearTask(task.id)),
                                   "Could not update the task."
-                                )
-                              }
+                                );
+                                setClearingId("");
+                              }}
                               aria-label={`Mark "${task.title}" as ${task.done ? "not done" : "done"}`}
                               style={{ accentColor: "#44bfb5", width: 15, height: 15, cursor: "pointer" }}
                             />
@@ -453,6 +459,8 @@ function ProjectsView({
                             >
                               {task.title}
                             </span>
+
+                            {clearingId === task.id && <small style={muted}>Writing sub report…</small>}
 
                             <button
                               aria-label={`Delete task "${task.title}"`}
@@ -526,6 +534,14 @@ function ProjectsView({
                           ))
                         )}
                       </div>
+
+                      <ReportHierarchy
+                        projectId={project.id}
+                        tasks={tasks}
+                        ready={ready}
+                        version={version}
+                        onChanged={onChanged}
+                      />
                     </div>
                   )}
                 </div>
