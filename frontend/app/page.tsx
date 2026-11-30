@@ -18,6 +18,7 @@ import { ModeToggle, type AssistantMode } from "./components/ModeToggle";
 import { CalculatorPanel } from "./components/CalculatorPanel";
 import { EarthGlobe } from "./components/EarthGlobe";
 import { WelcomeScreen } from "./components/WelcomeScreen";
+import { OrganizationBilling } from "./components/OrganizationBilling";
 import { API_URL } from "../lib/config";
 import { authFetch, formatApiError } from "../lib/authFetch";
 
@@ -372,7 +373,7 @@ export default function Home() {
   const [assistantMode, setAssistantMode] = useState<AssistantMode>("chat");
 
   // Welcome page shown before the login / sign-up screen
-  const [entryView, setEntryView] = useState<"welcome" | "auth">("welcome");
+  const [entryView, setEntryView] = useState<"welcome" | "auth" | "organization">("welcome");
   const [authStart, setAuthStart] = useState<"signin" | "signup">("signin");
 
   const supabaseMissing = !isSupabaseConfigured();
@@ -1096,12 +1097,17 @@ export default function Home() {
   }
 
   if (authState === "signedOut") {
+    if (entryView === "organization") {
+      return <OrganizationBilling onBack={() => setEntryView("welcome")} />;
+    }
+
     return entryView === "welcome" ? (
       <WelcomeScreen
         onStart={(mode) => {
           setAuthStart(mode);
           setEntryView("auth");
         }}
+        onOrganization={() => setEntryView("organization")}
       />
     ) : (
       <AuthScreen

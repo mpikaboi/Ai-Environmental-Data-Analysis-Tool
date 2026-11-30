@@ -25,7 +25,13 @@ const features = [
   },
 ];
 
-export function WelcomeScreen({ onStart }: { onStart: (mode: AuthMode) => void }) {
+export function WelcomeScreen({
+  onStart,
+  onOrganization,
+}: {
+  onStart: (mode: AuthMode) => void;
+  onOrganization: () => void;
+}) {
   return (
     <main
       style={{
@@ -87,15 +93,15 @@ export function WelcomeScreen({ onStart }: { onStart: (mode: AuthMode) => void }
             onClick={() => onStart("signin")}
             style={{ padding: "9px 18px" }}
           >
-            Log in
+            Individual login
           </button>
           <button
             type="button"
             className="primary-button"
-            onClick={() => onStart("signup")}
+            onClick={onOrganization}
             style={{ padding: "9px 18px" }}
           >
-            Sign up
+            Organization login
           </button>
         </nav>
       </header>
@@ -168,7 +174,7 @@ export function WelcomeScreen({ onStart }: { onStart: (mode: AuthMode) => void }
             onClick={() => onStart("signup")}
             style={{ padding: "13px 26px", fontSize: 14 }}
           >
-            Get started
+            Get started (individual sign up)
           </button>
           <button
             type="button"
@@ -176,7 +182,15 @@ export function WelcomeScreen({ onStart }: { onStart: (mode: AuthMode) => void }
             onClick={() => onStart("signin")}
             style={{ padding: "13px 26px", fontSize: 14 }}
           >
-            I already have an account
+            Individual login
+          </button>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={onOrganization}
+            style={{ padding: "13px 26px", fontSize: 14 }}
+          >
+            Organization login
           </button>
         </div>
 
