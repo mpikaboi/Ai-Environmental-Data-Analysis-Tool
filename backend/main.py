@@ -5,7 +5,7 @@ import os
 import re
 import uuid
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Optional
 from xml.etree import ElementTree as StdElementTree
 
 import httpx
@@ -15,6 +15,7 @@ from docx import Document
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
@@ -23,7 +24,11 @@ from pypdf import PdfReader
 from auth import get_current_user
 from geo_tools_routes import router as geo_tools_router
 from report_export import EXPORTERS, safe_filename
+from section_routes import load_sections_for_ai, router as section_router
+from data_routes import router as data_router
+import data_engine
 from visualization_routes import router as visualization_router
+import docx_reader
 import kml_engine
 
 # Load private environment variables from backend/.env
@@ -41,11 +46,30 @@ app = FastAPI(
 )
 
 app.include_router(visualization_router)
+app.include_router(section_router)
+app.include_router(data_router)
 app.include_router(geo_tools_router)
+
+@app.middleware("http")
+async def report_unexpected_errors(request, call_next):
+    """Turn a crash into a readable JSON error. Added before CORS so the browser can still read it."""
+    try:
+        return await call_next(request)
+    except Exception as error:
+        import traceback
+
+        traceback.print_exc()
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"The backend hit an error: {type(error).__name__}: {error}"},
+        )
+
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000"],
+    # Also allow 127.0.0.1 and other local ports (Next.js moves to 3001 when 3000 is busy).
+    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -70,7 +94,9 @@ ALLOWED_EXTENSIONS = {
     ".kmz",
 }
 
-MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
+# Largest single file accepted (raise with the MAX_UPLOAD_MB environment variable)
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "50"))
+MAX_FILE_SIZE = MAX_UPLOAD_MB * 1024 * 1024
 
 
 # =========================================================
@@ -263,7 +289,7 @@ async def upload_files(
                 "filename": filename,
                 "file_type": extension,
                 "status": "error",
-                "error": "File exceeds the 20 MB limit."
+                "error": f"File exceeds the {MAX_UPLOAD_MB} MB limit."
             })
             continue
 
@@ -413,19 +439,32 @@ OPENROUTER_MODEL = os.getenv(
     "openrouter/free"
 ).strip()
 
-MAX_ANALYSIS_FILE_SIZE = 20 * 1024 * 1024
-MAX_AI_CONTEXT_LENGTH = 30000
+MAX_ANALYSIS_FILE_SIZE = MAX_FILE_SIZE
+
+# How much text may be sent to the model. Lower these if your model has a small context window.
+MAX_AI_CONTEXT_LENGTH = int(os.getenv("MAX_AI_CONTEXT_CHARS", "60000"))
+MAX_DOC_TEXT_CHARS = int(os.getenv("MAX_DOC_TEXT_CHARS", "40000"))
+
+# Reply budget. Reasoning models spend part of it on thinking, so keep it generous.
+OPENROUTER_MAX_TOKENS = int(os.getenv("OPENROUTER_MAX_TOKENS", "6000"))
 
 
 # =========================================================
 # 13. PREPARE FILE CONTENT FOR AI ANALYSIS
 # =========================================================
 
-def prepare_file_for_ai(content: bytes, filename: str):
+def prepare_file_for_ai(content: bytes, filename: str, question: str = ""):
     extension = Path(filename).suffix.lower()
 
     # CSV and Excel
     if extension in {".csv", ".xlsx", ".xls"}:
+
+        # Preferred: Python profiles every row of every sheet and the AI gets that evidence.
+        # If anything goes wrong, fall through to the earlier first-sheet summary below.
+        try:
+            return data_engine.evidence_for_ai(content, filename)
+        except Exception:
+            pass
 
         if extension == ".csv":
             try:
@@ -483,22 +522,15 @@ def prepare_file_for_ai(content: bytes, filename: str):
             "extracted_text": text[:10000]
         }
 
-    # Word document
+    # Word document: paragraphs and tables, chosen by relevance when large
     elif extension == ".docx":
 
-        document = Document(io.BytesIO(content))
-
-        text = "\n".join(
-            paragraph.text
-            for paragraph in document.paragraphs
+        return docx_reader.read_docx(
+            content,
+            filename,
+            question,
+            MAX_DOC_TEXT_CHARS
         )
-
-        return {
-            "filename": filename,
-            "type": extension,
-            "paragraphs": len(document.paragraphs),
-            "extracted_text": text[:10000]
-        }
 
     # Text
     elif extension == ".txt":
@@ -662,7 +694,9 @@ async def ask_openrouter(system_prompt: str, chat_messages: list):
             *chat_messages
         ],
         "temperature": 0.2,
-        "max_tokens": 3000
+        "max_tokens": OPENROUTER_MAX_TOKENS,
+        # Models that think first can use their whole budget before answering.
+        "reasoning": {"effort": "low"}
     }
 
     try:
@@ -756,13 +790,23 @@ async def ask_openrouter(system_prompt: str, chat_messages: list):
                     OPENROUTER_MODEL
                 )
 
+                if finish_reason == "length":
+                    advice = (
+                        "The model used its whole reply budget before answering "
+                        "(common with models that think first). Try again, set "
+                        "OPENROUTER_MAX_TOKENS higher, or choose a different model "
+                        "in OPENROUTER_MODEL."
+                    )
+                else:
+                    advice = "Check the selected model and try again."
+
                 raise HTTPException(
                     status_code=502,
                     detail=(
                         "The AI provider returned no readable answer. "
                         f"Model: {returned_model}. "
                         f"Finish reason: {finish_reason}. "
-                        "Check the selected model and try again."
+                        f"{advice}"
                     )
                 )
 
@@ -1067,6 +1111,20 @@ def build_result_records(
     return records
 
 
+def parse_section_ids(raw: str) -> list:
+    """The section ids sent with a question: a JSON list of at most 200 ids."""
+
+    try:
+        ids = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="section_ids must be a JSON list.")
+
+    if not isinstance(ids, list) or len(ids) > 200 or not all(isinstance(item, str) for item in ids):
+        raise HTTPException(status_code=400, detail="section_ids must be a list of at most 200 ids.")
+
+    return ids
+
+
 @app.post("/analyze")
 async def analyze_files(
     question: Annotated[
@@ -1074,12 +1132,16 @@ async def analyze_files(
         Form(description="Enter your data analysis question")
     ],
     files: Annotated[
-        list[UploadFile],
-        File(description="Upload one or more files for AI analysis")
-    ],
+        Optional[list[UploadFile]],
+        File(description="Files for AI analysis (optional when section_ids are given)")
+    ] = None,
     history: Annotated[
         str,
         Form(description="Earlier conversation turns as a JSON list")
+    ] = "[]",
+    section_ids: Annotated[
+        str,
+        Form(description="Saved file sections to use, as a JSON list of ids")
     ] = "[]",
     user=Depends(get_current_user),
 ):
@@ -1090,10 +1152,13 @@ async def analyze_files(
             detail="Please enter an analysis question."
         )
 
-    if not files:
+    files = files or []
+    chosen_sections = parse_section_ids(section_ids)
+
+    if not files and not chosen_sections:
         raise HTTPException(
             status_code=400,
-            detail="Please upload at least one file."
+            detail="Please upload at least one file or choose file sections."
         )
 
     file_data = []
@@ -1124,13 +1189,13 @@ async def analyze_files(
         if len(content) > MAX_ANALYSIS_FILE_SIZE:
             raise HTTPException(
                 status_code=413,
-                detail=f"{filename} exceeds the 20 MB limit."
+                detail=f"{filename} exceeds the {MAX_UPLOAD_MB} MB limit."
             )
 
-        if total_size > 40 * 1024 * 1024:
+        if total_size > 2 * MAX_FILE_SIZE:
             raise HTTPException(
                 status_code=413,
-                detail="Combined upload size exceeds 40 MB."
+                detail=f"Combined upload size exceeds {2 * MAX_UPLOAD_MB} MB."
             )
 
         if not content:
@@ -1143,7 +1208,8 @@ async def analyze_files(
 
             extracted_data = prepare_file_for_ai(
                 content,
-                filename
+                filename,
+                question
             )
 
             file_data.append(extracted_data)
@@ -1161,6 +1227,10 @@ async def analyze_files(
                 status_code=422,
                 detail=f"Could not process {filename}: {str(error)}"
             )
+
+    # Saved file sections chosen in the chat: read from the database, nothing is re-uploaded
+    if chosen_sections:
+        file_data.extend(load_sections_for_ai(user.id, chosen_sections))
 
     # Prepare AI context (file data + earlier conversation + new question)
     chat_history = trim_history(parse_history(history))
@@ -1182,6 +1252,11 @@ async def analyze_files(
         "message": "InsightAI analysis completed.",
         "question": question,
         "files_analysed": len(file_data),
+        # What the AI was actually given: whole files that were uploaded, and chosen sections
+        "context": {
+            "whole_files": [item.get("filename", "") for item in file_data if "sections_included" not in item],
+            "sections": [title for item in file_data for title in item.get("sections_included", [])],
+        },
         "analysis": ai_result["answer"],
         "model": ai_result["model"],
         "usage": ai_result["usage"],

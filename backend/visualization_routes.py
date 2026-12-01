@@ -1,4 +1,4 @@
-"""Authenticated chart generation and Supabase asset storage for GeoAnalysis."""
+﻿"""Authenticated chart generation and Supabase asset storage for GeoAnalysis."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ except ImportError:
 
 router = APIRouter(tags=["Visualisations"])
 
-MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_FILE_BYTES = 30 * 1024 * 1024
 ALLOWED_EXTENSIONS = {"csv", "xlsx", "xls", "json"}
 STORAGE_BUCKET = "reports"
 
@@ -169,7 +169,7 @@ async def visualize_files(
         if len(content) > MAX_FILE_BYTES:
             errors.append({
                 "filename": filename,
-                "error": "File exceeds the 20 MB visualisation limit.",
+                "error": "File exceeds the 30 MB visualisation limit.",
             })
             continue
 
