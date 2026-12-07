@@ -4,12 +4,15 @@ Python reads every row of every sheet, calculates the statistics and returns pag
 rows. The AI only receives the compact evidence built here, never the raw dataset, so its
 context window no longer limits how much of a file can be analysed.
 
-Kept in one small module on purpose:
-  read_tables      every sheet of a file, as DataFrames
-  profile          per-sheet and per-column statistics, missing values, duplicates
-  evidence_for_ai  the compact, verified package sent to the AI
-  page_table       one page of rows with search and sorting (for the Data Explorer)
-  export_csv       the same rows as CSV text
+Kept in one module on purpose:
+  read_tables          every sheet of a file, as DataFrames with the file's own headers
+  profile              per-sheet and per-column statistics, missing values, duplicates
+  evidence_for_ai      the compact, verified package sent to the AI
+  run_query            filter, group, aggregate and sort (for the Data Explorer and the AI)
+  apply_transforms     saved cleaning and shaping steps, applied in order
+  detect / calculate   elevation and borehole-coordinate helpers
+  page_table           one page of rows, with headings and their Excel column letters
+  export_csv / excel / json   the same rows in each format
 """
 
 from __future__ import annotations
@@ -17,9 +20,12 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 from collections import OrderedDict
+from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 TABLE_EXTENSIONS = {".csv", ".xlsx", ".xls"}
@@ -42,20 +48,120 @@ def is_table(filename: str) -> bool:
 
 # ------------------------------------------------------------------- reading
 
+def _is_blank(value) -> bool:
+    """True for an empty cell: missing, or text that is only spaces."""
+    if value is None:
+        return True
+
+    if isinstance(value, str):
+        return value.strip() == ""
+
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_number(value) -> bool:
+    if isinstance(value, (int, float, np.number)) and not isinstance(value, bool):
+        return True
+
+    if isinstance(value, str):
+        try:
+            float(value.replace(",", ""))
+            return True
+        except ValueError:
+            return False
+
+    return False
+
+
+def _is_text(value) -> bool:
+    """Text (or a date) rather than a number. Used to find the first row that holds headers."""
+    if isinstance(value, datetime):
+        return True
+
+    return isinstance(value, str) and not _is_number(value)
+
+
+def _coerce_numbers(frame: pd.DataFrame) -> pd.DataFrame:
+    """Text columns that hold only numbers become numeric, so statistics and calculations work."""
+    for column in frame.columns:
+        series = frame[column]
+
+        if series.dtype != object:
+            continue
+
+        converted = pd.to_numeric(series, errors="coerce")
+
+        if series.notna().any() and converted.notna().sum() == series.notna().sum():
+            frame[column] = converted
+
+    return frame
+
+
+def _tidy_frame(raw: pd.DataFrame) -> pd.DataFrame:
+    """
+    Turns a sheet read without headers into a table, using the sheet's own headers:
+      - Cells holding only spaces are treated as empty; fully blank rows and columns are removed.
+      - The headers are the first row that contains text. Rows above it are not part of the table.
+      - A column whose header cell is blank is ignored, even if it holds data.
+      - Two headers with the same text get " (2)", " (3)" so every column has a unique name.
+    No names are invented: every column name comes from the file.
+    """
+    raw = raw.replace(r"^\s*$", np.nan, regex=True)
+    raw = raw.dropna(axis=1, how="all").dropna(axis=0, how="all").reset_index(drop=True)
+
+    if raw.empty:
+        return pd.DataFrame()
+
+    heading_position = next(
+        (position for position in range(len(raw)) if any(_is_text(value) for value in raw.iloc[position])),
+        0,
+    )
+    headings = list(raw.iloc[heading_position])
+    body = raw.iloc[heading_position + 1:].reset_index(drop=True)
+
+    keep: list[int] = []
+    names: list[str] = []
+    seen: set[str] = set()
+
+    for position, heading in enumerate(headings):
+        text = "" if _is_blank(heading) else str(heading).strip()
+
+        if text == "":
+            continue  # blank header: ignored
+
+        name, counter = text, 2
+
+        while name in seen:
+            name = f"{text} ({counter})"
+            counter += 1
+
+        seen.add(name)
+        keep.append(position)
+        names.append(name)
+
+    result = body.iloc[:, keep].copy()
+    result.columns = names
+    return _coerce_numbers(result)
+
+
 def read_tables(content: bytes, filename: str) -> dict:
     """Every sheet of the file as {sheet name: DataFrame}. A CSV has one sheet, named after the file."""
     extension = Path(filename).suffix.lower()
 
     if extension == ".csv":
         try:
-            frame = pd.read_csv(io.BytesIO(content))
+            raw = pd.read_csv(io.BytesIO(content), header=None, dtype=object)
         except UnicodeDecodeError:
-            frame = pd.read_csv(io.BytesIO(content), encoding="latin-1")
+            raw = pd.read_csv(io.BytesIO(content), header=None, dtype=object, encoding="latin-1")
 
-        return {Path(filename).stem or "Sheet1": frame}
+        return {Path(filename).stem or "Sheet1": _tidy_frame(raw)}
 
     if extension in {".xlsx", ".xls"}:
-        return {str(name): frame for name, frame in pd.read_excel(io.BytesIO(content), sheet_name=None).items()}
+        sheets = pd.read_excel(io.BytesIO(content), sheet_name=None, header=None)
+        return {str(name): _tidy_frame(frame) for name, frame in sheets.items()}
 
     raise ValueError(f"{extension or 'This'} files are not tables.")
 
@@ -155,7 +261,7 @@ def profile_sheet(name: str, frame: pd.DataFrame) -> dict:
         "rows": int(len(frame)),
         "columns": int(len(frame.columns)),
         "duplicate_rows": duplicates,
-        "empty_rows": int(frame.isna().all(axis=1).sum()),
+        "empty_rows": int(_is_blank_frame(frame).all(axis=1).sum()),
         "column_profiles": [_column_profile(frame[column], column in detailed) for column in frame.columns],
     }
 
@@ -176,15 +282,15 @@ def _preview(frame: pd.DataFrame) -> list:
     return json.loads(frame.head(PREVIEW_ROWS).to_json(orient="records", date_format="iso", default_handler=str))
 
 
-def evidence_for_ai(content: bytes, filename: str) -> dict:
+def evidence_for_ai(content: bytes, filename: str, tables: dict | None = None) -> dict:
     """
     The compact package the AI receives instead of the raw file. Every number comes from
     Python and covers the whole file, not a sample. Kept within EVIDENCE_MAX_CHARS.
     """
-    tables = read_tables(content, filename)
+    tables = tables if tables is not None else read_tables(content, filename)
     result = profile(tables)
 
-    first_name, first_frame = next(iter(tables.items()))
+    first_frame = next(iter(tables.values()))
     first = result["sheets"][0]
 
     evidence = {
@@ -232,10 +338,512 @@ def evidence_for_ai(content: bytes, filename: str) -> dict:
     return evidence
 
 
+# -------------------------------------------------------------- column lookup
+
+def _column(frame: pd.DataFrame, name):
+    """
+    The frame's own column label that matches name: exact text first, then ignoring case and
+    surrounding spaces. Returns the real label, so it works even when the label is not text.
+    """
+    wanted = str(name).strip()
+    labels = list(frame.columns)
+
+    for label in labels:
+        if str(label) == wanted:
+            return label
+
+    lowered = wanted.lower()
+
+    for label in labels:
+        if str(label).strip().lower() == lowered:
+            return label
+
+    raise ValueError(f"Column not found: {wanted}")
+
+
+def _is_blank_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """True for each cell that is missing, or holds only spaces."""
+    spaces = frame.astype(str).apply(lambda column: column.str.strip() == "")
+    return frame.isna() | spaces
+
+
+def _blank_series(series: pd.Series) -> pd.Series:
+    return series.isna() | (series.astype(str).str.strip() == "")
+
+
+# ------------------------------------------------------------------- queries
+#
+# A query is a small plain dictionary, so it can come from the Data Explorer or from the AI:
+#   {"filters": [{"column": "Pb_ppm", "op": ">", "value": 50}],
+#    "group_by": ["Hole"], "aggregate": [{"column": "Pb_ppm", "function": "mean"}],
+#    "columns": ["Hole", "Depth"], "sort": {"column": "Depth", "desc": true}, "limit": 20}
+# Python runs it over the whole sheet. Nothing here can change the data.
+
+OPERATORS = {"=", "!=", ">", ">=", "<", "<=", "contains", "not_contains", "is_empty", "not_empty"}
+AGGREGATES = {"count", "sum", "mean", "median", "min", "max"}
+MAX_QUERY_ROWS = 200
+MAX_FILTERS = 8
+
+
+def _compare(series: pd.Series, op: str, value) -> pd.Series:
+    if op in {"contains", "not_contains"}:
+        found = series.astype(str).str.lower().str.contains(str(value).lower(), regex=False, na=False)
+        return found if op == "contains" else ~found
+
+    if op == "is_empty":
+        return _blank_series(series)
+
+    if op == "not_empty":
+        return ~_blank_series(series)
+
+    if pd.api.types.is_numeric_dtype(series):
+        number = pd.to_numeric(value, errors="coerce")
+
+        if pd.isna(number):
+            raise ValueError(f"{value!r} is not a number, but {series.name} holds numbers.")
+
+        values, target = series, float(number)
+    elif pd.api.types.is_datetime64_any_dtype(series):
+        date = pd.to_datetime(value, errors="coerce")
+
+        if pd.isna(date):
+            raise ValueError(f"{value!r} is not a date, but {series.name} holds dates.")
+
+        values, target = series, date
+    else:
+        values = series.astype(str).str.strip().str.lower()
+        target = str(value).strip().lower()
+
+    comparisons = {
+        "=": values == target,
+        "!=": values != target,
+        ">": values > target,
+        ">=": values >= target,
+        "<": values < target,
+        "<=": values <= target,
+    }
+    return comparisons[op]
+
+
+def apply_filters(frame: pd.DataFrame, filters: list) -> pd.DataFrame:
+    """Keeps the rows that match every filter. Raises ValueError for anything invalid."""
+    if len(filters) > MAX_FILTERS:
+        raise ValueError(f"At most {MAX_FILTERS} filters are allowed.")
+
+    result = frame
+
+    for item in filters:
+        op = str(item.get("op", "")).strip()
+
+        if op not in OPERATORS:
+            raise ValueError(f"Unknown operator: {op}")
+
+        column = _column(result, item.get("column", ""))
+        mask = _compare(result[column], op, item.get("value", "")).fillna(False).astype(bool)
+        result = result[mask]
+
+    return result
+
+
+def _aggregate(frame: pd.DataFrame, group_by: list, aggregates: list) -> pd.DataFrame:
+    """Each aggregate becomes one output column. Without group_by, the result is a single row."""
+    specs: dict[str, tuple] = {}
+
+    for item in aggregates:
+        function = str(item.get("function", "")).lower()
+
+        if function not in AGGREGATES:
+            raise ValueError(f"Unknown function: {function}")
+
+        if item.get("column"):
+            column = _column(frame, item["column"])
+            specs[f"{function}({column})"] = (column, function)
+        elif function == "count":
+            specs["count"] = (None, "count")
+        else:
+            raise ValueError(f"{function} needs a column.")
+
+    if not specs:
+        specs["count"] = (None, "count")
+
+    if not group_by:
+        row = {}
+
+        for label, (column, function) in specs.items():
+            row[label] = len(frame) if column is None else frame[column].agg(function)
+
+        return pd.DataFrame([row])
+
+    grouped = frame.groupby(group_by, dropna=False)
+    parts = {}
+
+    for label, (column, function) in specs.items():
+        parts[label] = grouped.size() if column is None else grouped[column].agg(function)
+
+    return pd.DataFrame(parts).reset_index()
+
+
+def run_query(frame: pd.DataFrame, plan: dict, max_rows: int = MAX_QUERY_ROWS) -> dict:
+    """Filter, group, aggregate, sort and limit. Returns real rows plus how many matched."""
+    if not isinstance(plan, dict):
+        raise ValueError("The query must be an object.")
+
+    result = apply_filters(frame, plan.get("filters") or [])
+    matched = int(len(result))
+
+    group_by = [_column(result, name) for name in (plan.get("group_by") or [])]
+    aggregates = plan.get("aggregate") or []
+
+    if group_by or aggregates:
+        result = _aggregate(result, group_by, aggregates)
+    elif plan.get("columns"):
+        result = result[[_column(result, name) for name in plan["columns"]]]
+
+    sort = plan.get("sort") or {}
+
+    if sort.get("column"):
+        label = _column(result, sort["column"])
+        result = result.sort_values(label, ascending=not sort.get("desc", False), na_position="last", kind="stable")
+
+    limit = max(1, min(int(plan.get("limit") or max_rows), max_rows))
+    window = result.head(limit)
+
+    return {
+        "columns": [str(column) for column in window.columns],
+        "rows": json.loads(window.to_json(orient="values", date_format="iso", default_handler=str)),
+        "matched_rows": matched,
+        "result_rows": int(len(result)),
+        "returned_rows": int(len(window)),
+        "source_rows": int(len(frame)),
+    }
+
+
+# ------------------------------------------------------------- clean & shape
+#
+# A transform is a small plain dictionary, saved in order per file and sheet, so cleaning and
+# shaping survive a logout, a page refresh, or the backend restarting. The stored file itself
+# is never changed: apply_transforms rebuilds the cleaned table from the original every time.
+
+TRANSFORM_OPS = {
+    "drop_column", "drop_empty_columns", "rename_column", "drop_duplicates", "drop_empty_rows",
+    "drop_rows_with_only", "fill_missing", "cast_type", "calculate_elevation",
+}
+FILL_METHODS = {"mean", "median", "mode", "zero", "value"}
+CAST_TYPES = {"number", "text", "date"}
+MAX_TRANSFORMS = 100
+
+
+def _to_number(value, column) -> float:
+    number = pd.to_numeric(value, errors="coerce")
+
+    if pd.isna(number):
+        raise ValueError(f'"{value}" is not a number, so it cannot fill {column}.')
+
+    return float(number)
+
+
+def _fill_value(series: pd.Series, method: str, value):
+    if method == "zero":
+        return 0
+
+    if method == "value":
+        return value
+
+    if method == "mode":
+        modes = series.mode(dropna=True)
+        return modes.iloc[0] if len(modes) else None
+
+    numbers = pd.to_numeric(series, errors="coerce").dropna()
+
+    if numbers.empty:
+        raise ValueError(f"{series.name} has no numbers to take a {method} from.")
+
+    return float(numbers.mean() if method == "mean" else numbers.median())
+
+
+def apply_transform(frame: pd.DataFrame, step: dict) -> pd.DataFrame:
+    """One cleaning or shaping step. Raises ValueError with a plain-language reason."""
+    op = step.get("op")
+
+    if op not in TRANSFORM_OPS:
+        raise ValueError(f"Unknown step: {op}")
+
+    if op == "drop_column":
+        names = step.get("columns") or ([step["column"]] if step.get("column") else [])
+
+        if not names:
+            raise ValueError("No columns were chosen.")
+
+        return frame.drop(columns=[_column(frame, name) for name in names])
+
+    if op == "drop_rows_with_only":
+        chosen_names = step.get("columns") or []
+
+        if not chosen_names:
+            raise ValueError("No columns were chosen.")
+
+        chosen = [_column(frame, name) for name in chosen_names]
+
+        # "incomplete": delete any row with a blank in one of the chosen columns.
+        if step.get("mode", "only_these") == "incomplete":
+            return frame[~_is_blank_frame(frame[chosen]).any(axis=1)].reset_index(drop=True)
+
+        # "only_these": delete rows where the chosen columns have values and every other column is blank.
+        others = [column for column in frame.columns if column not in chosen]
+
+        if not others:
+            raise ValueError("Every column is chosen, so no row can be checked.")
+
+        holds_chosen = ~_is_blank_frame(frame[chosen]).all(axis=1)
+        holds_others = ~_is_blank_frame(frame[others]).all(axis=1)
+        return frame[~(holds_chosen & ~holds_others)].reset_index(drop=True)
+
+    if op == "drop_empty_columns":
+        keep = ~_is_blank_frame(frame).all(axis=0).to_numpy()
+        return frame.loc[:, keep]
+
+    if op == "rename_column":
+        to = str(step.get("to", "")).strip()
+
+        if not to:
+            raise ValueError("The new column name is empty.")
+
+        source = _column(frame, step["column"])
+
+        if any(str(label) == to for label in frame.columns if label != source):
+            raise ValueError(f'A column named "{to}" already exists.')
+
+        return frame.rename(columns={source: to})
+
+    if op == "drop_duplicates":
+        columns = [_column(frame, name) for name in step.get("columns") or []] or None
+        return frame.drop_duplicates(subset=columns).reset_index(drop=True)
+
+    if op == "drop_empty_rows":
+        columns = [_column(frame, name) for name in step.get("columns") or []]
+        blank = _is_blank_frame(frame[columns] if columns else frame)
+        return frame[~blank.all(axis=1)].reset_index(drop=True)
+
+    if op == "fill_missing":
+        method = step.get("method", "value")
+
+        if method not in FILL_METHODS:
+            raise ValueError(f"Unknown fill method: {method}")
+
+        column = _column(frame, step["column"])
+        result = frame.copy()
+        fill = _fill_value(result[column], method, step.get("value"))
+
+        if method == "value" and pd.api.types.is_numeric_dtype(result[column]):
+            fill = _to_number(fill, column)
+
+        result[column] = result[column].fillna(fill)
+        return result
+
+    if op == "cast_type":
+        kind = step.get("type")
+
+        if kind not in CAST_TYPES:
+            raise ValueError(f"Unknown type: {kind}")
+
+        column = _column(frame, step["column"])
+        result = frame.copy()
+
+        if kind == "number":
+            result[column] = pd.to_numeric(result[column], errors="coerce")
+        elif kind == "date":
+            result[column] = pd.to_datetime(result[column], errors="coerce")
+        else:
+            result[column] = result[column].astype(str).replace("nan", "")
+
+        return result
+
+    if op == "calculate_elevation":
+        return calculate_elevation(frame, step["collar_column"], step["water_column"], step.get("new_column", "Groundwater_Elevation"))
+
+    raise ValueError(f"Unknown step: {op}")
+
+
+def apply_transforms(frame: pd.DataFrame, steps: list) -> tuple:
+    """Every saved step, in order. A step that no longer applies (a column since removed, say)
+    is skipped and reported, instead of breaking the whole table."""
+    result = frame
+    skipped = []
+
+    for step in (steps or [])[:MAX_TRANSFORMS]:
+        try:
+            result = apply_transform(result, step)
+        except (ValueError, KeyError, TypeError) as error:
+            skipped.append({"step": step, "reason": str(error)})
+
+    return result, skipped
+
+
+# --------------------------------------------------------------- elevation
+
+COLLAR_PATTERN = re.compile(r"(collar|ground|surface|top.?of.?casing|\btoc\b).*elev|elev.*(collar|ground|surface)", re.IGNORECASE)
+WATER_PATTERN = re.compile(r"water.?level|depth.?to.?water|\bdtw\b|water.?depth", re.IGNORECASE)
+
+
+def detect_columns(frame: pd.DataFrame, pattern: "re.Pattern") -> list:
+    """Numeric columns whose name matches a pattern."""
+    return [str(column) for column in frame.columns if pattern.search(str(column)) and pd.api.types.is_numeric_dtype(frame[column])]
+
+
+def detect_elevation_columns(frame: pd.DataFrame) -> dict:
+    return {"collar_candidates": detect_columns(frame, COLLAR_PATTERN), "water_candidates": detect_columns(frame, WATER_PATTERN)}
+
+
+def calculate_elevation(frame: pd.DataFrame, collar_column: str, water_column: str, new_column: str = "Elevation") -> pd.DataFrame:
+    """
+    Adds new_column = collar minus water, placed directly after the water column.
+    A row with a missing value in either column is left blank. If a column with
+    new_column already exists, it is replaced and moved to the new position.
+    """
+    collar = _column(frame, collar_column)
+    water = _column(frame, water_column)
+
+    if new_column in (str(collar), str(water)):
+        raise ValueError("The elevation column cannot be the collar or water column.")
+
+    collar_values = pd.to_numeric(frame[collar], errors="coerce")
+    water_values = pd.to_numeric(frame[water], errors="coerce")
+
+    if collar_values.isna().all():
+        raise ValueError(f"{collar} has no numeric values.")
+
+    if water_values.isna().all():
+        raise ValueError(f"{water} has no numeric values.")
+
+    result = frame.drop(columns=[new_column]) if new_column in frame.columns else frame.copy()
+    position = list(result.columns).index(water) + 1
+    result.insert(position, new_column, collar_values - water_values)
+    return result
+
+# -------------------------------------------------------------- coordinates
+
+LAT_PATTERN = re.compile(r"(?<![a-z])lat(itude)?(?![a-z])", re.IGNORECASE)
+LON_PATTERN = re.compile(r"(?<![a-z])(lon|lng|long|longitude)(?![a-z])", re.IGNORECASE)
+EASTING_PATTERN = re.compile(r"(?<![a-z])east(ing)?(?![a-z])", re.IGNORECASE)
+NORTHING_PATTERN = re.compile(r"(?<![a-z])north(ing)?(?![a-z])", re.IGNORECASE)
+ID_PATTERN = re.compile(r"hole|borehole|(?<![a-z])bh(?![a-z])|well|site|station", re.IGNORECASE)
+
+MAX_COORDINATE_POINTS = 500
+
+
+def detect_coordinate_columns(frame: pd.DataFrame) -> dict:
+    """What looks usable for comparing borehole locations: an id column, and either
+    latitude/longitude or easting/northing (projected, e.g. UTM metres)."""
+    id_matches = [str(column) for column in frame.columns if ID_PATTERN.search(str(column))]
+
+    return {
+        "id_candidates": id_matches or [str(frame.columns[0])],
+        "lat_candidates": detect_columns(frame, LAT_PATTERN),
+        "lon_candidates": detect_columns(frame, LON_PATTERN),
+        "easting_candidates": detect_columns(frame, EASTING_PATTERN),
+        "northing_candidates": detect_columns(frame, NORTHING_PATTERN),
+    }
+
+
+def _haversine_m(lat1, lon1, lat2, lon2):
+    radius = 6371000.0
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    dp, dl = np.radians(lat2 - lat1), np.radians(lon2 - lon1)
+    a = np.sin(dp / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(dl / 2) ** 2
+    return radius * 2 * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+
+
+def borehole_distances(frame: pd.DataFrame, id_column: str, x_column: str, y_column: str, kind: str = "latlon", nearest_only: bool = True) -> dict:
+    """
+    Distances in metres between boreholes (one point per row). kind="latlon" treats x/y as
+    longitude/latitude; kind="projected" treats them as already in metres (e.g. UTM).
+    nearest_only=True returns each borehole's nearest neighbour instead of every pair,
+    which keeps the result small however many boreholes there are.
+    """
+    id_col = _column(frame, id_column)
+    x_col = _column(frame, x_column)
+    y_col = _column(frame, y_column)
+
+    points = frame[[id_col, x_col, y_col]].copy()
+    points[x_col] = pd.to_numeric(points[x_col], errors="coerce")
+    points[y_col] = pd.to_numeric(points[y_col], errors="coerce")
+    points = points.dropna().drop_duplicates(subset=[id_col], keep="first")
+
+    if len(points) < 2:
+        raise ValueError("At least two boreholes with numeric coordinates are needed.")
+
+    if len(points) > MAX_COORDINATE_POINTS:
+        raise ValueError(f"Too many points ({len(points)}); filter to under {MAX_COORDINATE_POINTS} first.")
+
+    ids = points[id_col].astype(str).tolist()
+    x = points[x_col].to_numpy(dtype=float)
+    y = points[y_col].to_numpy(dtype=float)
+    n = len(ids)
+
+    if kind == "latlon":
+        def distance(i: int, j: int) -> float:
+            return float(_haversine_m(y[i], x[i], y[j], x[j]))
+    else:
+        def distance(i: int, j: int) -> float:
+            return float(np.hypot(x[i] - x[j], y[i] - y[j]))
+
+    if nearest_only:
+        pairs = []
+
+        for i in range(n):
+            best = min((j for j in range(n) if j != i), key=lambda j: distance(i, j))
+            pairs.append({"hole": ids[i], "nearest_hole": ids[best], "distance_m": round(distance(i, best), 2)})
+
+        pairs.sort(key=lambda row: row["distance_m"])
+        return {"unit": "metres", "count": n, "pairs": pairs}
+
+    pairs = [
+        {"hole_a": ids[i], "hole_b": ids[j], "distance_m": round(distance(i, j), 2)}
+        for i in range(n)
+        for j in range(i + 1, n)
+    ]
+    pairs.sort(key=lambda row: row["distance_m"])
+    return {"unit": "metres", "count": n, "pairs": pairs}
+
+
 # -------------------------------------------------------------------- paging
 
-def _filtered(frame: pd.DataFrame, search: str, sort: str, descending: bool) -> pd.DataFrame:
-    result = frame
+def column_letter(position: int) -> str:
+    """Excel column letter for a zero-based position: 0 -> A, 25 -> Z, 26 -> AA."""
+    letters = ""
+    number = position + 1
+
+    while number:
+        number, remainder = divmod(number - 1, 26)
+        letters = chr(65 + remainder) + letters
+
+    return letters
+
+
+def _headings(frame: pd.DataFrame) -> list:
+    """Each heading as Python reads it: its Excel column letter, its type and how many cells hold a value."""
+    headings = []
+
+    for position, column in enumerate(frame.columns):
+        if pd.api.types.is_numeric_dtype(frame[column]):
+            kind = "number"
+        elif pd.api.types.is_datetime64_any_dtype(frame[column]):
+            kind = "date"
+        else:
+            kind = "text"
+
+        headings.append({
+            "letter": column_letter(position),
+            "name": str(column),
+            "type": kind,
+            "filled": int(frame[column].notna().sum()),
+        })
+
+    return headings
+
+
+def _filtered(frame: pd.DataFrame, search: str, sort: str, descending: bool, filters: list | None = None) -> pd.DataFrame:
+    result = apply_filters(frame, filters or [])
 
     if search.strip():
         needle = search.strip().lower()
@@ -243,15 +851,23 @@ def _filtered(frame: pd.DataFrame, search: str, sort: str, descending: bool) -> 
         result = result[text.any(axis=1)]
 
     if sort and sort in {str(column) for column in result.columns}:
-        column = next(column for column in result.columns if str(column) == sort)
-        result = result.sort_values(column, ascending=not descending, na_position="last", kind="stable")
+        label = _column(result, sort)
+        result = result.sort_values(label, ascending=not descending, na_position="last", kind="stable")
 
     return result
 
 
-def page_table(frame: pd.DataFrame, page: int, page_size: int, search: str = "", sort: str = "", descending: bool = False) -> dict:
+def page_table(
+    frame: pd.DataFrame,
+    page: int,
+    page_size: int,
+    search: str = "",
+    sort: str = "",
+    descending: bool = False,
+    filters: list | None = None,
+) -> dict:
     page_size = max(1, min(page_size, MAX_PAGE_SIZE))
-    result = _filtered(frame, search, sort, descending)
+    result = _filtered(frame, search, sort, descending, filters)
     total = int(len(result))
     pages = max(1, -(-total // page_size))
     page = max(1, min(page, pages))
@@ -260,6 +876,7 @@ def page_table(frame: pd.DataFrame, page: int, page_size: int, search: str = "",
 
     return {
         "columns": [str(column) for column in result.columns],
+        "headings": _headings(result),
         "rows": json.loads(window.to_json(orient="values", date_format="iso", default_handler=str)),
         "first_row_number": start + 1,
         "page": page,
@@ -270,5 +887,15 @@ def page_table(frame: pd.DataFrame, page: int, page_size: int, search: str = "",
     }
 
 
-def export_csv(frame: pd.DataFrame, search: str = "", sort: str = "", descending: bool = False) -> str:
-    return _filtered(frame, search, sort, descending).to_csv(index=False)
+def export_csv(frame: pd.DataFrame, search: str = "", sort: str = "", descending: bool = False, filters: list | None = None) -> str:
+    return _filtered(frame, search, sort, descending, filters).to_csv(index=False)
+
+
+def export_excel(frame: pd.DataFrame, search: str = "", sort: str = "", descending: bool = False, filters: list | None = None) -> bytes:
+    buffer = io.BytesIO()
+    _filtered(frame, search, sort, descending, filters).to_excel(buffer, index=False)
+    return buffer.getvalue()
+
+
+def export_json(frame: pd.DataFrame, search: str = "", sort: str = "", descending: bool = False, filters: list | None = None) -> str:
+    return _filtered(frame, search, sort, descending, filters).to_json(orient="records", date_format="iso", default_handler=str)

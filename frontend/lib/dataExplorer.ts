@@ -4,9 +4,12 @@ import { authFetch, formatApiError } from "./authFetch";
 export type SheetInfo = { name: string; rows: number; columns: number };
 export type SheetList = { file_id: string; name: string; sheets: SheetInfo[] };
 
+export type Heading = { letter: string; name: string; type: string; filled: number };
+
 export type TablePage = {
   sheet: string;
   columns: string[];
+  headings?: Heading[];
   rows: unknown[][];
   first_row_number: number;
   page: number;
@@ -16,7 +19,46 @@ export type TablePage = {
   all_rows: number;
 };
 
-export type TableQuery = { sheet: string; page: number; pageSize: number; search: string; sort: string; desc: boolean };
+export type Filter = { column: string; op: string; value: string };
+
+export const OPERATORS: { value: string; label: string; needsValue: boolean }[] = [
+  { value: "=", label: "equals", needsValue: true },
+  { value: "!=", label: "does not equal", needsValue: true },
+  { value: ">", label: "is greater than", needsValue: true },
+  { value: ">=", label: "is at least", needsValue: true },
+  { value: "<", label: "is less than", needsValue: true },
+  { value: "<=", label: "is at most", needsValue: true },
+  { value: "contains", label: "contains", needsValue: true },
+  { value: "not_contains", label: "does not contain", needsValue: true },
+  { value: "is_empty", label: "is empty", needsValue: false },
+  { value: "not_empty", label: "is not empty", needsValue: false },
+];
+
+export type TableQuery = {
+  sheet: string;
+  page: number;
+  pageSize: number;
+  search: string;
+  sort: string;
+  desc: boolean;
+  filters: Filter[];
+};
+
+export type ColumnSummary = {
+  name: string;
+  type: string;
+  missing: number;
+  missing_percent: number;
+  unique: number;
+  min?: number;
+  median?: number;
+  max?: number;
+  mean?: number;
+  std?: number | null;
+};
+
+export type SheetProfile = { sheet: string; rows: number; columns: number; duplicate_rows: number | null; column_profiles: ColumnSummary[] };
+export type FileProfile = { name: string; saved: boolean; sheets: SheetProfile[] };
 
 async function call<T>(path: string, fallback: string): Promise<T> {
   let response: Response;
@@ -45,18 +87,34 @@ const params = (query: Partial<TableQuery>) => {
   if (query.search) search.set("q", query.search);
   if (query.sort) search.set("sort", query.sort);
   if (query.desc) search.set("desc", "true");
+  if (query.filters?.length) search.set("filters", JSON.stringify(query.filters));
 
   return search.toString();
 };
 
-export const getSheets = (fileId: string) => call<SheetList>(`/data/sheets/${fileId}`, "Could not load the sheets.");
+export type SheetInfoState = SheetInfo & { cleaned: boolean; view: Partial<TableQuery> };
+export type SheetListState = { file_id: string; name: string; sheets: SheetInfoState[] };
+
+export const getSheets = (fileId: string) => call<SheetListState>(`/data/sheets/${fileId}`, "Could not load the sheets.");
+
+/** The statistics of every sheet. Saved after the first time, so later opens are instant. */
+export const getProfile = (fileId: string, refresh = false) =>
+  call<FileProfile>(`/data/profile/${fileId}${refresh ? "?refresh=true" : ""}`, "Could not load the column summary.");
+
+export type TablePageResult = TablePage & { skipped_steps: { step: TransformStep; reason: string }[] };
 
 export const getTable = (fileId: string, query: TableQuery) =>
-  call<TablePage>(`/data/table/${fileId}?${params(query)}`, "Could not load the table.");
+  call<TablePageResult>(`/data/table/${fileId}?${params(query)}`, "Could not load the table.");
 
-/** Downloads the sheet (with the current search and sort) as a CSV file. */
-export async function downloadCsv(fileId: string, query: TableQuery, fileName: string) {
-  const response = await authFetch(`${API_URL}/data/export/${fileId}?${params({ ...query, page: 0, pageSize: 0 })}`);
+export type ExportFormat = "csv" | "xlsx" | "json";
+
+const EXTENSIONS: Record<ExportFormat, string> = { csv: "csv", xlsx: "xlsx", json: "json" };
+
+/** Downloads the sheet (with the current search, sort and filters) in the chosen format. */
+export async function downloadTable(fileId: string, query: TableQuery, fileName: string, format: ExportFormat = "csv") {
+  const response = await authFetch(
+    `${API_URL}/data/export/${fileId}?${params({ ...query, page: 0, pageSize: 0 })}&format=${format}`
+  );
 
   if (!response.ok) {
     const body = await response.json().catch(() => null);
@@ -67,9 +125,144 @@ export async function downloadCsv(fileId: string, query: TableQuery, fileName: s
   const link = document.createElement("a");
 
   link.href = url;
-  link.download = fileName;
+  link.download = `${fileName}.${EXTENSIONS[format]}`;
   link.click();
   URL.revokeObjectURL(url);
 }
 
+/** Kept for compatibility; prefer downloadTable with a format. */
+export const downloadCsv = (fileId: string, query: TableQuery, fileName: string) => downloadTable(fileId, query, fileName, "csv");
+
 export const isTableFile = (name: string) => /\.(csv|xlsx|xls)$/i.test(name);
+
+// ------------------------------------------------------------- clean & shape
+
+export type TransformStep =
+  | { op: "drop_column"; column?: string; columns?: string[] }
+  | { op: "drop_empty_columns" }
+  | { op: "drop_rows_with_only"; columns: string[]; mode?: "only_these" | "incomplete" }
+  | { op: "rename_column"; column: string; to: string }
+  | { op: "drop_duplicates"; columns?: string[] }
+  | { op: "drop_empty_rows"; columns?: string[] }
+  | { op: "fill_missing"; column: string; method: "mean" | "median" | "mode" | "zero" | "value"; value?: string }
+  | { op: "cast_type"; column: string; type: "number" | "text" | "date" }
+  | { op: "calculate_elevation"; collar_column: string; water_column: string; new_column?: string };
+
+export type TransformPreview = {
+  sheet: string;
+  skipped_steps: { step: TransformStep; reason: string }[];
+  preview: TablePage;
+};
+
+const post = async <T>(path: string, body: unknown, fallback: string): Promise<T> => {
+  let response: Response;
+
+  try {
+    response = await authFetch(`${API_URL}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch (error) {
+    throw new Error(`Could not reach the analysis backend (${error instanceof Error ? error.message : "unknown error"}).`);
+  }
+
+  const result = await response.json().catch(() => null);
+
+  if (!response.ok) throw new Error(formatApiError(result?.detail, fallback));
+
+  return result as T;
+};
+
+export const getTransforms = (fileId: string, sheet: string) =>
+  call<{ sheet: string; transforms: TransformStep[] }>(
+    `/data/transforms/${fileId}?sheet=${encodeURIComponent(sheet)}`,
+    "Could not load the cleaning steps."
+  );
+
+export const addTransform = (fileId: string, sheet: string, step: TransformStep) =>
+  post<TransformPreview>("/data/transforms/add", { file_id: fileId, sheet, step }, "Could not apply that step.");
+
+export const setTransforms = (fileId: string, sheet: string, transforms: TransformStep[]) =>
+  post<TransformPreview>("/data/transforms/set", { file_id: fileId, sheet, transforms }, "Could not update the steps.");
+
+export const clearTransforms = (fileId: string, sheet: string) =>
+  post<TransformPreview>("/data/transforms/clear", { file_id: fileId, sheet, step: {} }, "Could not clear the steps.");
+
+// --------------------------------------------------------------- elevation
+
+export const addElevation = (fileId: string, sheet: string, collarColumn: string, waterColumn: string, newColumn = "Groundwater_Elevation") =>
+  post<TransformPreview>(
+    "/data/elevation",
+    { file_id: fileId, sheet, collar_column: collarColumn, water_column: waterColumn, new_column: newColumn },
+    "Could not calculate the elevation."
+  );
+
+// ---------------------------------------------------------- borehole rows
+
+/** The distinct values of one column, for the value list. */
+export const getColumnValues = (fileId: string, sheet: string, column: string) =>
+  call<{ sheet: string; column: string; values: string[]; total: number }>(
+    `/data/column-values/${fileId}?sheet=${encodeURIComponent(sheet)}&column=${encodeURIComponent(column)}`,
+    "Could not read that column."
+  );
+
+export type BoreholeRow = {
+  sheet: string;
+  column: string;
+  value: string;
+  total_rows: number;
+  values: Record<string, string | number | null>;
+  elevation: null | {
+    collar: string;
+    water: string;
+    collar_value: number;
+    water_value: number;
+    groundwater_elevation: number;
+  };
+};
+
+/** The whole row where column holds value, and its groundwater elevation when collar and water are given. */
+export const getBorehole = (fileId: string, sheet: string, column: string, value: string, collar = "", water = "") => {
+  const search = new URLSearchParams({ sheet, column, value });
+  if (collar) search.set("collar", collar);
+  if (water) search.set("water", water);
+
+  return call<BoreholeRow>(`/data/borehole/${fileId}?${search.toString()}`, "Could not load that row.");
+};
+
+// -------------------------------------------------------------- coordinates
+
+export type CoordinateCandidates = {
+  sheet: string;
+  id_candidates: string[];
+  lat_candidates: string[];
+  lon_candidates: string[];
+  easting_candidates: string[];
+  northing_candidates: string[];
+};
+
+export type DistancePairs = {
+  sheet: string;
+  unit: string;
+  count: number;
+  pairs: Record<string, string | number>[];
+};
+
+export const getCoordinateCandidates = (fileId: string, sheet: string) =>
+  call<CoordinateCandidates>(`/data/coordinates/${fileId}?sheet=${encodeURIComponent(sheet)}`, "Could not inspect the columns.");
+
+export const getDistances = (
+  fileId: string,
+  sheet: string,
+  idColumn: string,
+  xColumn: string,
+  yColumn: string,
+  kind: "latlon" | "projected",
+  nearestOnly: boolean
+) =>
+  post<DistancePairs>(
+    "/data/distances",
+    { file_id: fileId, sheet, id_column: idColumn, x_column: xColumn, y_column: yColumn, kind, nearest_only: nearestOnly },
+    "Could not compare the borehole locations."
+  );

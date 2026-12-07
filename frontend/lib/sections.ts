@@ -72,6 +72,9 @@ export const getSectionText = (sectionId: string) =>
 
 // ------------------------------------------------------- what a chat uses
 
+/** File types that can be read into sections. */
+export const isSectionFile = (name: string) => /\.(docx|pdf|xlsx|xls|csv|txt|json|xml|kml|kmz)$/i.test(name);
+
 export const sectionIds = (pick: SectionPick) => Object.values(pick).flatMap((list) => list.map((item) => item.id));
 
 export const sectionChars = (pick: SectionPick) =>
@@ -101,7 +104,7 @@ export async function loadChatSections(analysisId: string): Promise<SectionPick>
     (pick[row.file_sections.file_id] ??= []).push({
       id: row.section_id,
       chars: row.file_sections.char_count,
-      title: row.file_sections.title,
+      title: row.file_sections.title || "Section",
     });
   }
 

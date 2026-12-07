@@ -6,8 +6,11 @@ stored file, calculated by Python, never from an AI summary.
 
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
+from pydantic import BaseModel, Field
 
 try:
     from .auth import get_current_user
@@ -54,21 +57,98 @@ def _sheet(tables: dict, sheet: str):
     return tables[sheet], sheet
 
 
+def _state_row(file_id: str, sheet: str) -> dict:
+    row = (
+        get_supabase_admin()
+        .table("file_sheet_state")
+        .select("transforms,view")
+        .eq("file_id", file_id)
+        .eq("sheet", sheet)
+        .limit(1)
+        .execute()
+        .data
+    )
+    return row[0] if row else {"transforms": [], "view": {}}
+
+
+def _save_state(file_id: str, user_id: str, sheet: str, **fields) -> None:
+    row = {"file_id": file_id, "user_id": user_id, "sheet": sheet, **fields}
+
+    try:
+        get_supabase_admin().table("file_sheet_state").upsert(row, on_conflict="file_id,sheet").execute()
+    except Exception:
+        pass  # saving the state is a convenience; the response the user sees is unaffected
+
+
+def _cleaned_table(tables: dict, sheet_name: str, file_id: str):
+    """The sheet with its saved cleaning/shaping steps applied. Returns (frame, sheet name, skipped steps)."""
+    frame, name = _sheet(tables, sheet_name)
+    state = _state_row(file_id, name)
+    cleaned, skipped = data_engine.apply_transforms(frame, state["transforms"])
+    return cleaned, name, skipped
+
+
+def _filters(raw: str) -> list:
+    """Filters arrive as a JSON list in the query string."""
+    if not raw:
+        return []
+
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="The filters are not valid.")
+
+    if not isinstance(value, list):
+        raise HTTPException(status_code=400, detail="The filters are not valid.")
+
+    return value
+
+
 @router.get("/sheets/{file_id}")
 def sheets(file_id: str, user=Depends(get_current_user)):
     tables, file = _tables(file_id, user.id)
+    states = (
+        get_supabase_admin().table("file_sheet_state").select("sheet,transforms,view").eq("file_id", file_id).execute().data
+    )
+    by_sheet = {row["sheet"]: row for row in states}
 
     return {
         "file_id": file_id,
         "name": file["name"],
-        "sheets": [{"name": name, "rows": int(len(frame)), "columns": int(len(frame.columns))} for name, frame in tables.items()],
+        "sheets": [
+            {
+                "name": name,
+                "rows": int(len(frame)),
+                "columns": int(len(frame.columns)),
+                "cleaned": bool(by_sheet.get(name, {}).get("transforms")),
+                "view": by_sheet.get(name, {}).get("view") or {},
+            }
+            for name, frame in tables.items()
+        ],
     }
 
 
 @router.get("/profile/{file_id}")
-def profile(file_id: str, user=Depends(get_current_user)):
+def profile(file_id: str, refresh: bool = False, user=Depends(get_current_user)):
+    """The statistics of every sheet. Saved after the first calculation; refresh=true recalculates."""
+    file = _owned_file(file_id, user.id)
+    supabase = get_supabase_admin()
+
+    if not refresh:
+        saved = supabase.table("file_profiles").select("profile").eq("file_id", file_id).limit(1).execute().data
+
+        if saved:
+            return {"name": file["name"], "saved": True, **saved[0]["profile"]}
+
     tables, file = _tables(file_id, user.id)
-    return {"name": file["name"], **data_engine.profile(tables)}
+    result = data_engine.profile(tables)
+
+    try:
+        supabase.table("file_profiles").upsert({"file_id": file_id, "user_id": user.id, "profile": result}).execute()
+    except Exception:
+        pass  # saving is a convenience: the statistics are still returned
+
+    return {"name": file["name"], "saved": False, **result}
 
 
 @router.get("/table/{file_id}")
@@ -80,20 +160,225 @@ def table(
     q: str = "",
     sort: str = "",
     desc: bool = False,
+    filters: str = "",
+    remember: bool = True,
     user=Depends(get_current_user),
 ):
     tables, _ = _tables(file_id, user.id)
-    frame, name = _sheet(tables, sheet)
-    return {"sheet": name, **data_engine.page_table(frame, page, page_size, q, sort, desc)}
+    frame, name, skipped = _cleaned_table(tables, sheet, file_id)
+    parsed_filters = _filters(filters)
+
+    if remember:
+        _save_state(
+            file_id, user.id, name,
+            view={"search": q, "sort": sort, "desc": desc, "filters": parsed_filters, "page": page, "page_size": page_size},
+        )
+
+    try:
+        result = data_engine.page_table(frame, page, page_size, q, sort, desc, parsed_filters)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+    return {"sheet": name, "skipped_steps": skipped, **result}
+
+
+@router.get("/state/{file_id}")
+def state(file_id: str, sheet: str = "", user=Depends(get_current_user)):
+    """The saved cleaning steps and view for a sheet, so the Explorer can restore exactly where the user left off."""
+    tables, _ = _tables(file_id, user.id)
+    _, name = _sheet(tables, sheet)
+    return {"sheet": name, **_state_row(file_id, name)}
+
+
+EXPORT_FORMATS = {
+    "csv": ("text/csv", "csv", data_engine.export_csv),
+    "xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx", data_engine.export_excel),
+    "json": ("application/json", "json", data_engine.export_json),
+}
 
 
 @router.get("/export/{file_id}")
-def export(file_id: str, sheet: str = "", q: str = "", sort: str = "", desc: bool = False, user=Depends(get_current_user)):
+def export(
+    file_id: str,
+    sheet: str = "",
+    q: str = "",
+    sort: str = "",
+    desc: bool = False,
+    filters: str = "",
+    format: str = "csv",
+    user=Depends(get_current_user),
+):
+    if format not in EXPORT_FORMATS:
+        raise HTTPException(status_code=400, detail=f"Unknown export format: {format}. Use csv, xlsx or json.")
+
     tables, file = _tables(file_id, user.id)
-    frame, name = _sheet(tables, sheet)
+    frame, name, _ = _cleaned_table(tables, sheet, file_id)
+    media_type, extension, writer = EXPORT_FORMATS[format]
+
+    try:
+        content = writer(frame, q, sort, desc, _filters(filters))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error))
 
     return Response(
-        content=data_engine.export_csv(frame, q, sort, desc),
-        media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{name}.csv"'},
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{name}.{extension}"'},
     )
+
+
+class QueryRequest(BaseModel):
+    file_id: str
+    sheet: str = ""
+    query: dict = Field(default_factory=dict)
+
+
+@router.post("/query")
+def query(body: QueryRequest, user=Depends(get_current_user)):
+    """Filter, rank, group and aggregate a sheet. Python runs it over every row, after any
+    cleaning/shaping steps saved for that sheet."""
+    tables, _ = _tables(body.file_id, user.id)
+    frame, name, _ = _cleaned_table(tables, body.sheet, body.file_id)
+
+    try:
+        return {"sheet": name, **data_engine.run_query(frame, body.query)}
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(status_code=422, detail=f"The query could not run: {error}")
+
+
+# ------------------------------------------------------------- clean & shape
+
+class TransformRequest(BaseModel):
+    file_id: str
+    sheet: str = ""
+    step: dict
+
+
+class TransformsRequest(BaseModel):
+    file_id: str
+    sheet: str = ""
+    transforms: list = Field(default_factory=list)
+
+
+def _preview_result(file_id: str, name: str, cleaned, skipped) -> dict:
+    preview = data_engine.page_table(cleaned, 1, 20)
+    return {"sheet": name, "skipped_steps": skipped, "preview": preview}
+
+
+@router.get("/transforms/{file_id}")
+def list_transforms(file_id: str, sheet: str = "", user=Depends(get_current_user)):
+    tables, _ = _tables(file_id, user.id)
+    _, name = _sheet(tables, sheet)
+    return {"sheet": name, "transforms": _state_row(file_id, name)["transforms"]}
+
+
+@router.post("/transforms/add")
+def add_transform(body: TransformRequest, user=Depends(get_current_user)):
+    """Adds one cleaning/shaping step (on top of whatever is already saved) and returns a preview."""
+    tables, _ = _tables(body.file_id, user.id)
+    frame, name = _sheet(tables, body.sheet)
+    steps = _state_row(body.file_id, name)["transforms"] + [body.step]
+
+    cleaned, skipped = data_engine.apply_transforms(frame, steps)
+    own_error = next((item for item in skipped if item["step"] == body.step), None)
+
+    if own_error:
+        raise HTTPException(status_code=422, detail=own_error["reason"])
+
+    _save_state(body.file_id, user.id, name, transforms=steps)
+    return _preview_result(body.file_id, name, cleaned, skipped)
+
+
+@router.post("/transforms/set")
+def set_transforms(body: TransformsRequest, user=Depends(get_current_user)):
+    """Replaces the whole list of steps (used to remove or reorder one)."""
+    tables, _ = _tables(body.file_id, user.id)
+    frame, name = _sheet(tables, body.sheet)
+    cleaned, skipped = data_engine.apply_transforms(frame, body.transforms)
+    _save_state(body.file_id, user.id, name, transforms=body.transforms)
+    return _preview_result(body.file_id, name, cleaned, skipped)
+
+
+@router.post("/transforms/clear")
+def clear_transforms(body: TransformRequest, user=Depends(get_current_user)):
+    tables, _ = _tables(body.file_id, user.id)
+    frame, name = _sheet(tables, body.sheet)
+    _save_state(body.file_id, user.id, name, transforms=[])
+    return _preview_result(body.file_id, name, frame, [])
+
+
+# --------------------------------------------------------------- elevation
+
+@router.get("/elevation/{file_id}")
+def elevation_columns(file_id: str, sheet: str = "", user=Depends(get_current_user)):
+    """Columns that look like collar elevation and water level, to confirm or pick from."""
+    tables, _ = _tables(file_id, user.id)
+    frame, name, _ = _cleaned_table(tables, sheet, file_id)
+    return {"sheet": name, **data_engine.detect_elevation_columns(frame)}
+
+
+class ElevationRequest(BaseModel):
+    file_id: str
+    sheet: str = ""
+    collar_column: str
+    water_column: str
+    new_column: str = "Groundwater_Elevation"
+
+
+@router.post("/elevation")
+def add_elevation(body: ElevationRequest, user=Depends(get_current_user)):
+    """Adds a saved step that calculates groundwater elevation = collar elevation - water level."""
+    tables, _ = _tables(body.file_id, user.id)
+    frame, name = _sheet(tables, body.sheet)
+    step = {
+        "op": "calculate_elevation",
+        "collar_column": body.collar_column,
+        "water_column": body.water_column,
+        "new_column": body.new_column,
+    }
+    steps = _state_row(body.file_id, name)["transforms"] + [step]
+
+    try:
+        cleaned, skipped = data_engine.apply_transforms(frame, steps)
+    except Exception as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+    own_error = next((item for item in skipped if item["step"] == step), None)
+
+    if own_error:
+        raise HTTPException(status_code=422, detail=own_error["reason"])
+
+    _save_state(body.file_id, user.id, name, transforms=steps)
+    return _preview_result(body.file_id, name, cleaned, skipped)
+
+
+# -------------------------------------------------------------- coordinates
+
+@router.get("/coordinates/{file_id}")
+def coordinate_columns(file_id: str, sheet: str = "", user=Depends(get_current_user)):
+    """Columns that look like a borehole id and coordinates, to confirm or pick from."""
+    tables, _ = _tables(file_id, user.id)
+    frame, name, _ = _cleaned_table(tables, sheet, file_id)
+    return {"sheet": name, **data_engine.detect_coordinate_columns(frame)}
+
+
+class DistanceRequest(BaseModel):
+    file_id: str
+    sheet: str = ""
+    id_column: str
+    x_column: str
+    y_column: str
+    kind: str = "latlon"
+    nearest_only: bool = True
+
+
+@router.post("/distances")
+def distances(body: DistanceRequest, user=Depends(get_current_user)):
+    """How far apart the boreholes are, and (with nearest_only) each one's closest neighbour."""
+    tables, _ = _tables(body.file_id, user.id)
+    frame, name, _ = _cleaned_table(tables, body.sheet, body.file_id)
+
+    try:
+        return {"sheet": name, **data_engine.borehole_distances(frame, body.id_column, body.x_column, body.y_column, body.kind, body.nearest_only)}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error))

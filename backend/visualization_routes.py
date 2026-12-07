@@ -1,9 +1,12 @@
-﻿"""Authenticated chart generation and Supabase asset storage for GeoAnalysis."""
+"""Authenticated chart generation and Supabase asset storage for GeoAnalysis."""
 
 from __future__ import annotations
 
+import io
 import re
 import uuid
+
+import pandas as pd
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -20,7 +23,30 @@ except ImportError:
 
 router = APIRouter(tags=["Visualisations"])
 
-MAX_FILE_BYTES = 30 * 1024 * 1024
+MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_SHEETS = 6
+
+
+def _targets(filename: str, content: bytes, errors: list) -> list:
+    """(sheet, label) pairs to chart. A CSV, JSON or single-sheet workbook is one (None, None)."""
+    if not filename.lower().endswith((".xlsx", ".xls")):
+        return [(None, None)]
+
+    try:
+        names = pd.ExcelFile(io.BytesIO(content)).sheet_names
+    except Exception:
+        return [(None, None)]  # the normal path reports the read error
+
+    if len(names) <= 1:
+        return [(None, None)]
+
+    if len(names) > MAX_SHEETS:
+        errors.append({
+            "filename": filename,
+            "error": f"Charts were made for the first {MAX_SHEETS} of {len(names)} sheets.",
+        })
+
+    return [(name, f"{filename} - {name}") for name in names[:MAX_SHEETS]]
 ALLOWED_EXTENSIONS = {"csv", "xlsx", "xls", "json"}
 STORAGE_BUCKET = "reports"
 
@@ -169,7 +195,7 @@ async def visualize_files(
         if len(content) > MAX_FILE_BYTES:
             errors.append({
                 "filename": filename,
-                "error": "File exceeds the 30 MB visualisation limit.",
+                "error": "File exceeds the 20 MB visualisation limit.",
             })
             continue
 
@@ -180,64 +206,68 @@ async def visualize_files(
             })
             continue
 
-        try:
-            # Generate Base64 images and original PNG bytes.
-            dataset_result = generate_visualizations(
-                filename,
-                content,
-                include_png_bytes=True,
-            )
+        # A workbook with several sheets gets charts for each sheet (up to MAX_SHEETS).
+        for sheet, label in _targets(filename, content, errors):
+            try:
+                # Generate Base64 images and original PNG bytes.
+                dataset_result = generate_visualizations(
+                    filename,
+                    content,
+                    include_png_bytes=True,
+                    sheet=sheet,
+                    label=label,
+                )
 
-            charts_for_response = []
+                charts_for_response = []
 
-            for index, chart in enumerate(dataset_result["charts"]):
+                for index, chart in enumerate(dataset_result["charts"]):
 
-                png_bytes = chart.pop("png_bytes", None)
+                    png_bytes = chart.pop("png_bytes", None)
 
-                if save_charts:
-                    if not png_bytes:
-                        raise RuntimeError(
-                            f"PNG output missing for chart '{chart['title']}'."
+                    if save_charts:
+                        if not png_bytes:
+                            raise RuntimeError(
+                                f"PNG output missing for chart '{chart['title']}'."
+                            )
+
+                        asset = _upload_chart(
+                            png_bytes=png_bytes,
+                            user_id=str(user.id),
+                            analysis_id=analysis_id,
+                            chart_title=chart["title"],
+                            chart_type=chart["type"],
+                            dataset_name=dataset_result["dataset"],
+                            chart_index=index,
                         )
 
-                    asset = _upload_chart(
-                        png_bytes=png_bytes,
-                        user_id=str(user.id),
-                        analysis_id=analysis_id,
-                        chart_title=chart["title"],
-                        chart_type=chart["type"],
-                        dataset_name=dataset_result["dataset"],
-                        chart_index=index,
-                    )
+                        # Return metadata and Base64 to the frontend.
+                        # Never return raw binary PNG bytes.
+                        chart["asset_id"] = asset["id"]
+                        chart["storage_bucket"] = STORAGE_BUCKET
+                        chart["storage_path"] = asset["storage_path"]
 
-                    # Return metadata and Base64 to the frontend.
-                    # Never return raw binary PNG bytes.
-                    chart["asset_id"] = asset["id"]
-                    chart["storage_bucket"] = STORAGE_BUCKET
-                    chart["storage_path"] = asset["storage_path"]
+                        saved_assets.append({
+                            "id": asset["id"],
+                            "title": chart["title"],
+                            "type": chart["type"],
+                            "storage_path": asset["storage_path"],
+                        })
+                    else:
+                        # Not saved: the chart image is returned inline only.
+                        chart["asset_id"] = None
+                        chart["storage_bucket"] = None
+                        chart["storage_path"] = None
 
-                    saved_assets.append({
-                        "id": asset["id"],
-                        "title": chart["title"],
-                        "type": chart["type"],
-                        "storage_path": asset["storage_path"],
-                    })
-                else:
-                    # Not saved: the chart image is returned inline only.
-                    chart["asset_id"] = None
-                    chart["storage_bucket"] = None
-                    chart["storage_path"] = None
+                    charts_for_response.append(chart)
 
-                charts_for_response.append(chart)
+                dataset_result["charts"] = charts_for_response
+                results.append(dataset_result)
 
-            dataset_result["charts"] = charts_for_response
-            results.append(dataset_result)
-
-        except Exception as exc:
-            errors.append({
-                "filename": filename,
-                "error": str(exc),
-            })
+            except Exception as exc:
+                errors.append({
+                    "filename": label or filename,
+                    "error": str(exc),
+                })
 
     if not results:
         detail = "; ".join(

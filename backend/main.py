@@ -24,9 +24,11 @@ from pypdf import PdfReader
 from auth import get_current_user
 from geo_tools_routes import router as geo_tools_router
 from report_export import EXPORTERS, safe_filename
-from section_routes import load_sections_for_ai, router as section_router
+from section_routes import load_sections_for_ai, router as section_router, _owned_file as _owned_file_row, BUCKET as STORAGE_BUCKET
+from supabase_client import get_supabase_admin
 from data_routes import router as data_router
 import data_engine
+import query_planner
 from visualization_routes import router as visualization_router
 import docx_reader
 import kml_engine
@@ -462,7 +464,8 @@ def prepare_file_for_ai(content: bytes, filename: str, question: str = ""):
         # Preferred: Python profiles every row of every sheet and the AI gets that evidence.
         # If anything goes wrong, fall through to the earlier first-sheet summary below.
         try:
-            return data_engine.evidence_for_ai(content, filename)
+            tables = data_engine.cached_tables(data_engine.content_key(content), lambda: content, filename)
+            return data_engine.evidence_for_ai(content, filename, tables)
         except Exception:
             pass
 
@@ -985,26 +988,35 @@ def clean_number(value, digits: int = 6):
     return round(number, digits)
 
 
-def calculate_table_statistics(content: bytes, filename: str):
+def calculate_table_statistics(content: bytes, filename: str) -> list:
     """Per-column statistics for CSV/Excel files, calculated with pandas.
 
-    Returns None for other file types or if the table cannot be profiled,
+    One record per sheet (a CSV has one), each with the same shape as before plus a "sheet"
+    name. Returns an empty list for other file types or if the table cannot be profiled,
     so the normal analysis is never blocked by this step.
     """
-    extension = Path(filename).suffix.lower()
-
-    if extension not in {".csv", ".xlsx", ".xls"}:
-        return None
+    if not data_engine.is_table(filename):
+        return []
 
     try:
-        if extension == ".csv":
-            try:
-                df = pd.read_csv(io.BytesIO(content))
-            except UnicodeDecodeError:
-                df = pd.read_csv(io.BytesIO(content), encoding="latin-1")
-        else:
-            df = pd.read_excel(io.BytesIO(content))
+        tables = data_engine.cached_tables(data_engine.content_key(content), lambda: content, filename)
+    except Exception:
+        return []
 
+    records = []
+
+    for sheet, frame in tables.items():
+        record = profile_sheet_statistics(frame, filename, sheet)
+
+        if record:
+            records.append(record)
+
+    return records
+
+
+def profile_sheet_statistics(df, filename: str, sheet: str):
+    """The statistics record of one sheet, or None if it cannot be profiled."""
+    try:
         columns = []
 
         for position in range(min(len(df.columns), MAX_PROFILED_COLUMNS)):
@@ -1067,6 +1079,7 @@ def calculate_table_statistics(content: bytes, filename: str):
             "origin": "calculated",
             "method": "pandas",
             "source_file": filename,
+            "sheet": sheet,
             "rows": int(len(df)),
             "column_count": int(len(df.columns)),
             "profiled_columns": len(columns),
@@ -1143,6 +1156,11 @@ async def analyze_files(
         str,
         Form(description="Saved file sections to use, as a JSON list of ids")
     ] = "[]",
+    file_ids: Annotated[
+        str,
+        Form(description="Saved files to use (whole sheet/document), as a JSON list of ids. "
+                          "Content is read from storage, not re-uploaded.")
+    ] = "[]",
     user=Depends(get_current_user),
 ):
 
@@ -1154,20 +1172,37 @@ async def analyze_files(
 
     files = files or []
     chosen_sections = parse_section_ids(section_ids)
+    saved_file_ids = parse_section_ids(file_ids)  # same "[...] of strings" shape, reused here
 
-    if not files and not chosen_sections:
+    if not files and not chosen_sections and not saved_file_ids:
         raise HTTPException(
             status_code=400,
-            detail="Please upload at least one file or choose file sections."
+            detail="Please choose file sections or saved data, or upload a file."
         )
+
+    # Saved files (sections and the Data Explorer go through here too): read from storage by id,
+    # never re-uploaded. (filename, content) pairs, same shape as a freshly uploaded file.
+    sources: list[tuple[str, bytes]] = []
+
+    for file_id in saved_file_ids:
+        row = _owned_file_row(file_id, user.id)
+
+        try:
+            content = get_supabase_admin().storage.from_(STORAGE_BUCKET).download(row["storage_path"])
+        except Exception:
+            raise HTTPException(status_code=502, detail=f"Could not read {row['name']} from storage.")
+
+        sources.append((row["name"], content))
+
+    for file in files:
+        sources.append((file.filename or "unnamed_file", await file.read()))
 
     file_data = []
     calculated_results = []
     total_size = 0
 
-    for file in files:
+    for filename, content in sources:
 
-        filename = file.filename or "unnamed_file"
         extension = Path(filename).suffix.lower()
 
         if extension not in ALLOWED_EXTENSIONS:
@@ -1181,8 +1216,6 @@ async def analyze_files(
                 status_code=400,
                 detail="Please convert legacy .doc files to .docx."
             )
-
-        content = await file.read()
 
         total_size += len(content)
 
@@ -1212,12 +1245,22 @@ async def analyze_files(
                 question
             )
 
+            # Questions about particular rows, rankings or groups: Python runs the query over the
+            # whole sheet and the AI receives the real rows. Skipped silently if it cannot run.
+            if data_engine.is_table(filename) and isinstance(extracted_data, dict) and "sheets" in extracted_data:
+                tables = data_engine.cached_tables(data_engine.content_key(content), lambda: content, filename)
+                queries = await query_planner.answer_with_queries(ask_openrouter, question, tables)
+
+                if queries:
+                    extracted_data["query_results"] = queries
+                    extracted_data["query_note"] = (
+                        "query_results were selected and calculated by Python over every row of the sheet. "
+                        "Quote them exactly. matched_rows is the true number of matching rows."
+                    )
+
             file_data.append(extracted_data)
 
-            table_statistics = calculate_table_statistics(content, filename)
-
-            if table_statistics:
-                calculated_results.append(table_statistics)
+            calculated_results.extend(calculate_table_statistics(content, filename))
 
         except HTTPException:
             raise

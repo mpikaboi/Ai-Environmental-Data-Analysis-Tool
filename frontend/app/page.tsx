@@ -57,6 +57,7 @@ import {
 import { SectionsPage } from "./components/SectionsPage";
 import { DataExplorer } from "./components/DataExplorer";
 import { isTableFile } from "../lib/dataExplorer";
+import { isSectionFile } from "../lib/sections";
 
 
 import {
@@ -77,6 +78,8 @@ const navigation = [
   { name: "My Files", icon: "▤", group: "WORKSPACE" },
   { name: "AI Geologist", icon: "✳", group: "INTELLIGENCE" },
   { name: "Analytics", icon: "⌁", group: "INTELLIGENCE" },
+  { name: "File Sections", icon: "☰", group: "INTELLIGENCE" },
+  { name: "Data Explorer", icon: "▥", group: "INTELLIGENCE" },
   { name: "Geological Maps", icon: "◎", group: "INTELLIGENCE" },
   { name: "Reports", icon: "▧", group: "OUTPUTS" },
 ];
@@ -639,6 +642,43 @@ export default function Home() {
       return;
     }
 
+    if (!prompt) {
+      setAnalysisError("Enter a question for the AI Geologist.");
+      return;
+    }
+
+    // Documents and spreadsheets are never sent as raw uploads. Each one must be saved first
+    // (so it has a file_id) and is then read from storage, either as the sections chosen on
+    // the File Sections page, or, with none chosen, as the whole file via the same engine the
+    // Data Explorer uses. Only other kinds of file (images, map layers) are still uploaded raw.
+    const idsByFile = new Map<File, string>();
+
+    for (const file of files) {
+      if (!isSectionFile(file.name)) continue;
+
+      let fileId = savedFileIds.current.get(fileKey(file));
+
+      if (!fileId) {
+        try {
+          await storeFiles([file], selectedProjectId || null, (key, id) => savedFileIds.current.set(key, id));
+          fileId = savedFileIds.current.get(fileKey(file));
+        } catch (error) {
+          setAnalysisError(
+            `Could not save ${file.name} (${error instanceof Error ? error.message : "unknown error"}). ` +
+              "It has to be saved before it can be analysed."
+          );
+          return;
+        }
+      }
+
+      if (!fileId) {
+        setAnalysisError(`${file.name} could not be saved, so it cannot be analysed.`);
+        return;
+      }
+
+      idsByFile.set(file, fileId);
+    }
+
     // Chosen sections of attached files are read from the database; those files are not re-uploaded.
     const usedSections = activeSections(
       sectionPick,
@@ -646,11 +686,6 @@ export default function Home() {
         .map((file) => savedFileIds.current.get(fileKey(file)))
         .filter((id): id is string => Boolean(id))
     );
-
-    if (!prompt) {
-      setAnalysisError("Enter a question for the AI Geologist.");
-      return;
-    }
 
     const history = messages.map((message) => ({
       role: message.role,
@@ -677,13 +712,24 @@ export default function Home() {
     formData.append("question", prompt);
     formData.append("history", JSON.stringify(history));
 
-    files.forEach((file) => {
-      const fileId = savedFileIds.current.get(fileKey(file));
+    const wholeFileIds: string[] = [];
 
-      if (!fileId || !usedSections[fileId]?.length) {
-        formData.append("files", file);
+    files.forEach((file) => {
+      const fileId = idsByFile.get(file);
+
+      if (fileId) {
+        // A document or spreadsheet: read from storage by id, whole file or chosen sections, never raw bytes.
+        if (!usedSections[fileId]?.length) wholeFileIds.push(fileId);
+        return;
       }
+
+      // Not a document or spreadsheet (an image or map layer): uploaded as before.
+      formData.append("files", file);
     });
+
+    if (wholeFileIds.length) {
+      formData.append("file_ids", JSON.stringify(wholeFileIds));
+    }
 
     if (sectionIds(usedSections).length) {
       formData.append("section_ids", JSON.stringify(sectionIds(usedSections)));
@@ -1116,9 +1162,6 @@ export default function Home() {
     (sectionPick[file.id] ?? []).map((section) => ({ ...section, fileId: file.id, file: file.name }))
   );
 
-  /** Attached CSV and Excel files that are saved, for the Data Explorer. */
-  const tableFiles = attachedSavedFiles.filter((file) => isTableFile(file.name));
-
   /** Opens the Data Explorer for a file. A file not yet saved to My Files is saved first. */
   async function openExplorer(file: File) {
     setDataPanelOpen(false);
@@ -1513,7 +1556,8 @@ export default function Home() {
         <div
           className="geo-content"
           style={{
-            
+            position: "relative",
+            display: "grid",
             gridTemplateColumns: "minmax(0, 1fr) 300px",
             gridTemplateRows: "auto auto auto",
             columnGap: "24px",
@@ -1858,6 +1902,14 @@ export default function Home() {
                 onNavigate={setActivePage}
                 onOpenChat={openConversation}
                 onAttachToChat={attachStoredFileToChat}
+                onOpenSections={(file) => {
+                  setSectionsFor({ id: file.id, name: file.name });
+                  setActivePage("File Sections");
+                }}
+                onOpenExplorer={(file) => {
+                  setExplorerFileId(file.id);
+                  setActivePage("Data Explorer");
+                }}
                 onChanged={() =>
                   setDataVersion((version) => version + 1)
                 }
@@ -1870,7 +1922,6 @@ export default function Home() {
               {activePage === "Data Explorer" ? (
                 <div style={{ gridColumn: "1 / -1", gridRow: 1, minWidth: 0 }}>
                   <DataExplorer
-                    files={tableFiles}
                     startFileId={explorerFileId}
                     onBack={() => setActivePage("AI Geologist")}
                   />
@@ -1878,7 +1929,6 @@ export default function Home() {
               ) : activePage === "File Sections" ? (
                 <div style={{ gridColumn: "1 / -1", gridRow: 1, minWidth: 0 }}>
                   <SectionsPage
-                    files={attachedSavedFiles}
                     startFileId={sectionsFor?.id ?? null}
                     pick={sectionPick}
                     onChange={changeSections}
@@ -1908,7 +1958,144 @@ export default function Home() {
                 <>
                   {/* RIGHT: METRIC CARDS */}
 
-                  
+                  <aside
+                    className="metric-grid"
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "18px",
+                      gridColumn: 2,
+                      gridRow: 1,
+                      alignSelf: "start",
+                      position: "relative",
+                      zIndex: 1,
+                      width: "100%",
+                      minWidth: 0,
+                      boxSizing: "border-box",
+                      margin: 0,
+                      padding: 0,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        flex: "0 0 auto",
+                        justifyContent: "flex-end",
+                      }}
+                    >
+                      <button
+                        className="primary-button"
+                        onClick={() => setDataPanelOpen(true)}
+                        aria-expanded={dataPanelOpen}
+                        aria-controls="data-panel-title"
+                      >
+                        ＋ Add Dataset
+                      </button>
+                    </div>
+
+                    <div
+                      className="metric-card"
+                      style={{
+                        position: "relative",
+                        flex: "0 0 auto",
+                        width: "100%",
+                        height: "auto",
+                        minHeight: 190,
+                        margin: 0,
+                        boxSizing: "border-box",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <div className="metric-top">
+                        <span>SELECTED DATASETS</span>
+                        <i className="metric-icon cyan">▤</i>
+                      </div>
+
+                      <strong>
+                        {String(files.length).padStart(2, "0")}
+                      </strong>
+
+                      <small>
+                        <b className="metric-neutral">
+                          Current session
+                        </b>{" "}
+                        · ready to explore
+                      </small>
+
+                      <div className="metric-spark spark-one">
+                        <i /><i /><i /><i /><i /><i /><i />
+                      </div>
+                    </div>
+
+                    <div
+                      className="metric-card"
+                      style={{
+                        position: "relative",
+                        flex: "0 0 auto",
+                        width: "100%",
+                        height: "auto",
+                        minHeight: 190,
+                        margin: 0,
+                        boxSizing: "border-box",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <div className="metric-top">
+                        <span>ANALYSES COMPLETED</span>
+                        <i className="metric-icon violet">✳</i>
+                      </div>
+
+                      <strong>
+                        {String(analysisCount).padStart(2, "0")}
+                      </strong>
+
+                      <small>
+                        <b className="metric-positive">
+                          This session
+                        </b>{" "}
+                        · AI investigations
+                      </small>
+
+                      <div className="metric-spark spark-two">
+                        <i /><i /><i /><i /><i /><i /><i />
+                      </div>
+                    </div>
+
+                    <div
+                      className="metric-card"
+                      style={{
+                        position: "relative",
+                        flex: "0 0 auto",
+                        width: "100%",
+                        height: "auto",
+                        minHeight: 190,
+                        margin: 0,
+                        boxSizing: "border-box",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <div className="metric-top">
+                        <span>AI GEOLOGIST</span>
+                        <i className="metric-icon amber">⌁</i>
+                      </div>
+
+                      <strong className="metric-word">
+                        Ready to assist
+                      </strong>
+
+                      <small>
+                        <b className="metric-positive">
+                          Connected UI
+                        </b>{" "}
+                        · API response depends on backend
+                      </small>
+
+                      <div className="metric-pulse">
+                        <i /><i /><i />
+                      </div>
+                    </div>
+                  </aside>
+
                   {/* MAIN AI GEOLOGIST LAYOUT */}
 
                   <div
@@ -2008,7 +2195,34 @@ export default function Home() {
                               : "Add to project"}
                           </button>
 
-                          
+                          {/* GENERATE CHARTS BUTTON */}
+
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={handleGenerateCharts}
+                            disabled={
+                              isGeneratingCharts ||
+                              isAnalyzing ||
+                              chatLoading ||
+                              filesLoading ||
+                              !files.length ||
+                              !conversationId ||
+                              !sessionReady
+                            }
+                            title={
+                              !conversationId
+                                ? "Run and save an analysis first"
+                                : !files.length
+                                  ? "Attach a dataset first"
+                                  : "Generate charts from your saved analysis"
+                            }
+                          >
+                            {isGeneratingCharts
+                              ? "Generating charts…"
+                              : "▥ Generate charts"}
+                          </button>
+
                           <button
                             type="button"
                             className="secondary-button"
@@ -2096,6 +2310,19 @@ export default function Home() {
                                     marginBottom: 14,
                                   }}
                                 >
+                                  <div className="assistant-halo halo-one" />
+                                  <div className="assistant-halo halo-two" />
+
+                                  <div
+                                    className="assistant-core"
+                                    style={{ transform: "scale(1.1)" }}
+                                  >
+                                    G<span>✧</span>
+                                  </div>
+
+                                  <i className="orbit-dot dot-one" />
+                                  <i className="orbit-dot dot-two" />
+                                  <i className="orbit-dot dot-three" />
                                 </div>
 
                                 <div
@@ -2133,9 +2360,19 @@ export default function Home() {
                                   className="suggestion-area"
                                   style={{ width: "100%" }}
                                 >
-                              
+                                  <span>TRY ASKING</span>
 
-                                  
+                                  {suggestions.map((item) => (
+                                    <button
+                                      key={item}
+                                      onClick={() =>
+                                        chooseSuggestion(item)
+                                      }
+                                    >
+                                      {item}
+                                      <b>↗</b>
+                                    </button>
+                                  ))}
                                 </div>
                               </>
                             )}
@@ -2284,7 +2521,10 @@ export default function Home() {
                           <strong>Sections loaded ({loadedSections.length}) — only these are sent, not the whole file:</strong>
                           {loadedSections.map((section) => (
                             <span key={section.id} style={{ padding: "2px 8px", borderRadius: 12, border: "1px solid var(--border)" }}>
-                              {section.title.length > 40 ? `${section.title.slice(0, 40)}…` : section.title}
+                              {(() => {
+                                const label = section.title || "Section";
+                                return label.length > 40 ? `${label.slice(0, 40)}…` : label;
+                              })()}
                             </span>
                           ))}
                           <button
