@@ -58,6 +58,7 @@ import { SectionsPage } from "./components/SectionsPage";
 import { DataExplorer } from "./components/DataExplorer";
 import { isTableFile } from "../lib/dataExplorer";
 import { isSectionFile } from "../lib/sections";
+import { takeExplorerAttachment, type ExplorerAttachment } from "../lib/explorerHandoff";
 
 
 import {
@@ -414,6 +415,8 @@ export default function Home() {
   const [sectionPick, setSectionPick] = useState<SectionPick>({});
   const [sectionsFor, setSectionsFor] = useState<{ id: string; name: string } | null>(null);
   const [explorerFileId, setExplorerFileId] = useState<string | null>(null);
+  const [explorerAttachment, setExplorerAttachment] = useState<ExplorerAttachment | null>(null);
+  const [explorerOn, setExplorerOn] = useState<boolean[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -621,6 +624,35 @@ export default function Home() {
     }
   }
 
+  // The Data Explorer hands over its prepared data when the user returns to the chat.
+  useEffect(() => {
+    if (activePage !== "AI Geologist") return;
+
+    const handed = takeExplorerAttachment();
+
+    if (handed) {
+      setExplorerAttachment(handed);
+      setExplorerOn(handed.parts.map(() => true));
+    }
+  }, [activePage]);
+
+  /** The Data Explorer parts the user has switched on, as text placed in front of the question. */
+  function explorerAttachmentText(): string {
+    if (!explorerAttachment) return "";
+
+    const parts = explorerAttachment.parts.filter((_, index) => explorerOn[index]);
+
+    if (!parts.length) return "";
+
+    const body = parts.map((part) => `### ${part.title}\n${part.text}`).join("\n\n");
+
+    return (
+      `\n\n[Data Explorer data from "${explorerAttachment.fileName}", sheet "${explorerAttachment.sheet}". ` +
+      "Answer from these tables only, and say when a value is not in them.]\n" +
+      body
+    );
+  }
+
   async function analyzeFiles(event?: FormEvent) {
     event?.preventDefault();
 
@@ -709,7 +741,7 @@ export default function Home() {
 
     const formData = new FormData();
 
-    formData.append("question", prompt);
+    formData.append("question", `${prompt}${explorerAttachmentText()}`);
     formData.append("history", JSON.stringify(history));
 
     const wholeFileIds: string[] = [];
@@ -2539,6 +2571,64 @@ export default function Home() {
                           >
                             Swap sections
                           </button>
+                        </div>
+                      )}
+
+                      {explorerAttachment && (
+                        <div
+                          style={{
+                            width: "min(100%, 860px)",
+                            margin: "0 auto 8px",
+                            padding: "10px 12px",
+                            border: "1px solid var(--border)",
+                            borderRadius: 10,
+                            display: "grid",
+                            gap: 8,
+                            fontSize: 12,
+                          }}
+                        >
+                          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                            <strong>
+                              Data Explorer: {explorerAttachment.fileName} · {explorerAttachment.sheet}
+                            </strong>
+
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              style={{ marginLeft: "auto", padding: "3px 9px", fontSize: 11 }}
+                              onClick={() => {
+                                setExplorerAttachment(null);
+                                setExplorerOn([]);
+                              }}
+                            >
+                              Remove
+                            </button>
+                          </div>
+
+                          {explorerAttachment.parts.map((part, index) => (
+                            <label
+                              key={index}
+                              style={{ display: "flex", gap: 8, alignItems: "flex-start", cursor: "pointer" }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={Boolean(explorerOn[index])}
+                                onChange={(event) =>
+                                  setExplorerOn((previous) =>
+                                    previous.map((value, position) => (position === index ? event.target.checked : value))
+                                  )
+                                }
+                                style={{ marginTop: 2 }}
+                              />
+                              <span>
+                                {part.title}
+                                <small style={{ display: "block", color: "var(--muted)" }}>
+                                  {part.rows_included.toLocaleString()} of {part.rows_total.toLocaleString()} rows
+                                  {part.truncated ? " · shortened to fit the AI's limit" : ""}
+                                </small>
+                              </span>
+                            </label>
+                          ))}
                         </div>
                       )}
 

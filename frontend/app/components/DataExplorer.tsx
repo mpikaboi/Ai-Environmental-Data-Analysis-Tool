@@ -17,7 +17,7 @@ import {
   isTableFile,
   setTransforms,
   type CoordinateCandidates,
-  type DistancePairs,
+  type DistanceTables as DistanceResult,
   type ExportFormat,
   type Filter,
   type SheetInfoState,
@@ -29,6 +29,7 @@ import {
 import { inputStyle, messageOf, muted, useLoad } from "./viewKit";
 import { ColumnChecklist } from "./ColumnChecklist";
 import { SelectableTable } from "./SelectableTable";
+import { DistanceTables } from "./DistanceTables";
 
 /**
  * Data Explorer: browse, clean, shape and derive from the real rows of a CSV or Excel file.
@@ -138,13 +139,13 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
   const [elevationColumn, setElevationColumn] = useState("Elevation");
   const [elevationBusy, setElevationBusy] = useState(false);
 
+  // Compare locations: one distance table per borehole.
   const [coordinates, setCoordinates] = useState<CoordinateCandidates | null>(null);
   const [coordIdColumn, setCoordIdColumn] = useState("");
   const [xColumn, setXColumn] = useState("");
   const [yColumn, setYColumn] = useState("");
   const [coordKind, setCoordKind] = useState<"latlon" | "projected">("latlon");
-  const [nearestOnly, setNearestOnly] = useState(true);
-  const [distances, setDistances] = useState<DistancePairs | null>(null);
+  const [distances, setDistances] = useState<DistanceResult | null>(null);
   const [coordBusy, setCoordBusy] = useState(false);
 
   const file = files.find((item) => item.id === fileId);
@@ -420,7 +421,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
     setError("");
 
     try {
-      setDistances(await getDistances(fileId, query.sheet, coordIdColumn, xColumn, yColumn, coordKind, nearestOnly));
+      setDistances(await getDistances(fileId, query.sheet, coordIdColumn, xColumn, yColumn, coordKind));
     } catch (failure) {
       setError(messageOf(failure, "Could not compare the borehole locations."));
     } finally {
@@ -600,7 +601,8 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
           <strong style={{ fontSize: 13 }}>Calculate elevation</strong>
           <small style={muted}>
             Elevation = collar column − water column, calculated for every row. A row with a missing value in either column is
-            skipped and left blank. The result goes in the column named below; if that column doesn&apos;t exist it is created.
+            skipped and left blank. The result goes in the column named below, placed directly after the water column; if that
+            column doesn&apos;t exist it is created.
           </small>
 
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -637,23 +639,21 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
               <input value={elevationColumn} onChange={(event) => setElevationColumn(event.target.value)} style={inputStyle} />
             </label>
 
-            <button
-              className="primary-button"
-              disabled={elevationBusy || !collarColumn || !waterColumn}
-              onClick={calculateElevation}
-            >
+            <button className="primary-button" disabled={elevationBusy || !collarColumn || !waterColumn} onClick={calculateElevation}>
               Calculate
             </button>
           </div>
         </div>
       )}
 
-      {/* ---------------------------------------------------------- Coordinates */}
+      {/* ---------------------------------------------------------- Compare locations */}
 
       {tool === "coordinates" && (
         <div style={panelStyle}>
-          <strong style={{ fontSize: 13 }}>Compare borehole locations</strong>
-          <small style={muted}>Works out the real distance (in metres) between every borehole, from its coordinates.</small>
+          <strong style={{ fontSize: 13 }}>Compare locations</strong>
+          <small style={muted}>
+            For each borehole, a table lists every other borehole with its distance in metres, nearest first.
+          </small>
 
           {!coordinates ? (
             <small style={muted}>Looking at the columns…</small>
@@ -703,41 +703,13 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
                   </select>
                 </label>
 
-                <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12 }}>
-                  <input type="checkbox" checked={nearestOnly} onChange={(event) => setNearestOnly(event.target.checked)} />
-                  Nearest neighbour only (uncheck for every pair)
-                </label>
-
                 <button className="primary-button" disabled={coordBusy || !coordIdColumn || !xColumn || !yColumn} onClick={compareLocations}>
                   Compare
                 </button>
               </div>
 
               {distances && (
-                <div style={{ overflow: "auto", maxHeight: "40dvh", border: "1px solid var(--border)", borderRadius: 10, marginTop: 4 }}>
-                  <table style={{ borderCollapse: "collapse", fontSize: 12, minWidth: "100%" }}>
-                    <thead>
-                      <tr>
-                        {Object.keys(distances.pairs[0] ?? {}).map((heading) => (
-                          <th key={heading} style={cell(true)}>
-                            {heading.replace(/_/g, " ")}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {distances.pairs.map((row, index) => (
-                        <tr key={index}>
-                          {Object.values(row).map((value, position) => (
-                            <td key={position} style={cell(false)}>
-                              {String(value)}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                <DistanceTables result={distances} labels={coordKind === "latlon" ? ["Lon", "Lat"] : ["E", "N"]} />
               )}
             </>
           )}

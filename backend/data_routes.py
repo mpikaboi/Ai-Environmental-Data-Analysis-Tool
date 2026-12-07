@@ -1,4 +1,4 @@
-"""Endpoints for the Data Explorer: sheets, profile, paginated rows and CSV export.
+"""Endpoints for the Data Explorer: sheets, profile, paginated rows and export.
 
 Every route checks that the file belongs to the signed-in user. Rows come straight from the
 stored file, calculated by Python, never from an AI summary.
@@ -260,7 +260,7 @@ class TransformsRequest(BaseModel):
     transforms: list = Field(default_factory=list)
 
 
-def _preview_result(file_id: str, name: str, cleaned, skipped) -> dict:
+def _preview_result(name: str, cleaned, skipped) -> dict:
     preview = data_engine.page_table(cleaned, 1, 20)
     return {"sheet": name, "skipped_steps": skipped, "preview": preview}
 
@@ -286,7 +286,7 @@ def add_transform(body: TransformRequest, user=Depends(get_current_user)):
         raise HTTPException(status_code=422, detail=own_error["reason"])
 
     _save_state(body.file_id, user.id, name, transforms=steps)
-    return _preview_result(body.file_id, name, cleaned, skipped)
+    return _preview_result(name, cleaned, skipped)
 
 
 @router.post("/transforms/set")
@@ -296,7 +296,7 @@ def set_transforms(body: TransformsRequest, user=Depends(get_current_user)):
     frame, name = _sheet(tables, body.sheet)
     cleaned, skipped = data_engine.apply_transforms(frame, body.transforms)
     _save_state(body.file_id, user.id, name, transforms=body.transforms)
-    return _preview_result(body.file_id, name, cleaned, skipped)
+    return _preview_result(name, cleaned, skipped)
 
 
 @router.post("/transforms/clear")
@@ -304,7 +304,7 @@ def clear_transforms(body: TransformRequest, user=Depends(get_current_user)):
     tables, _ = _tables(body.file_id, user.id)
     frame, name = _sheet(tables, body.sheet)
     _save_state(body.file_id, user.id, name, transforms=[])
-    return _preview_result(body.file_id, name, frame, [])
+    return _preview_result(name, frame, [])
 
 
 # --------------------------------------------------------------- elevation
@@ -322,12 +322,15 @@ class ElevationRequest(BaseModel):
     sheet: str = ""
     collar_column: str
     water_column: str
-    new_column: str = "Groundwater_Elevation"
+    new_column: str = "Elevation"
 
 
 @router.post("/elevation")
 def add_elevation(body: ElevationRequest, user=Depends(get_current_user)):
-    """Adds a saved step that calculates groundwater elevation = collar elevation - water level."""
+    """
+    Adds a saved step: elevation = collar minus water, for every row, placed directly after
+    the water column. Rows with a missing value are left blank.
+    """
     tables, _ = _tables(body.file_id, user.id)
     frame, name = _sheet(tables, body.sheet)
     step = {
@@ -349,7 +352,7 @@ def add_elevation(body: ElevationRequest, user=Depends(get_current_user)):
         raise HTTPException(status_code=422, detail=own_error["reason"])
 
     _save_state(body.file_id, user.id, name, transforms=steps)
-    return _preview_result(body.file_id, name, cleaned, skipped)
+    return _preview_result(name, cleaned, skipped)
 
 
 # -------------------------------------------------------------- coordinates
@@ -369,16 +372,15 @@ class DistanceRequest(BaseModel):
     x_column: str
     y_column: str
     kind: str = "latlon"
-    nearest_only: bool = True
 
 
 @router.post("/distances")
 def distances(body: DistanceRequest, user=Depends(get_current_user)):
-    """How far apart the boreholes are, and (with nearest_only) each one's closest neighbour."""
+    """One table per borehole: every other borehole with its distance in metres, nearest first."""
     tables, _ = _tables(body.file_id, user.id)
     frame, name, _ = _cleaned_table(tables, body.sheet, body.file_id)
 
     try:
-        return {"sheet": name, **data_engine.borehole_distances(frame, body.id_column, body.x_column, body.y_column, body.kind, body.nearest_only)}
+        return {"sheet": name, **data_engine.borehole_distances(frame, body.id_column, body.x_column, body.y_column, body.kind)}
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error))

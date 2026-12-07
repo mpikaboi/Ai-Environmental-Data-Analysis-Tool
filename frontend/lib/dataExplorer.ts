@@ -191,45 +191,12 @@ export const clearTransforms = (fileId: string, sheet: string) =>
 
 // --------------------------------------------------------------- elevation
 
-export const addElevation = (fileId: string, sheet: string, collarColumn: string, waterColumn: string, newColumn = "Groundwater_Elevation") =>
+export const addElevation = (fileId: string, sheet: string, collarColumn: string, waterColumn: string, newColumn = "Elevation") =>
   post<TransformPreview>(
     "/data/elevation",
     { file_id: fileId, sheet, collar_column: collarColumn, water_column: waterColumn, new_column: newColumn },
     "Could not calculate the elevation."
   );
-
-// ---------------------------------------------------------- borehole rows
-
-/** The distinct values of one column, for the value list. */
-export const getColumnValues = (fileId: string, sheet: string, column: string) =>
-  call<{ sheet: string; column: string; values: string[]; total: number }>(
-    `/data/column-values/${fileId}?sheet=${encodeURIComponent(sheet)}&column=${encodeURIComponent(column)}`,
-    "Could not read that column."
-  );
-
-export type BoreholeRow = {
-  sheet: string;
-  column: string;
-  value: string;
-  total_rows: number;
-  values: Record<string, string | number | null>;
-  elevation: null | {
-    collar: string;
-    water: string;
-    collar_value: number;
-    water_value: number;
-    groundwater_elevation: number;
-  };
-};
-
-/** The whole row where column holds value, and its groundwater elevation when collar and water are given. */
-export const getBorehole = (fileId: string, sheet: string, column: string, value: string, collar = "", water = "") => {
-  const search = new URLSearchParams({ sheet, column, value });
-  if (collar) search.set("collar", collar);
-  if (water) search.set("water", water);
-
-  return call<BoreholeRow>(`/data/borehole/${fileId}?${search.toString()}`, "Could not load that row.");
-};
 
 // -------------------------------------------------------------- coordinates
 
@@ -242,11 +209,19 @@ export type CoordinateCandidates = {
   northing_candidates: string[];
 };
 
-export type DistancePairs = {
+/** One borehole's table: its own position, and every other borehole with its distance, nearest first. */
+export type DistanceTable = {
+  hole: string;
+  x: number;
+  y: number;
+  neighbours: { hole: string; distance_m: number }[];
+};
+
+export type DistanceTables = {
   sheet: string;
   unit: string;
   count: number;
-  pairs: Record<string, string | number>[];
+  tables: DistanceTable[];
 };
 
 export const getCoordinateCandidates = (fileId: string, sheet: string) =>
@@ -258,11 +233,10 @@ export const getDistances = (
   idColumn: string,
   xColumn: string,
   yColumn: string,
-  kind: "latlon" | "projected",
-  nearestOnly: boolean
+  kind: "latlon" | "projected"
 ) =>
-  post<DistancePairs>(
+  post<DistanceTables>(
     "/data/distances",
-    { file_id: fileId, sheet, id_column: idColumn, x_column: xColumn, y_column: yColumn, kind, nearest_only: nearestOnly },
+    { file_id: fileId, sheet, id_column: idColumn, x_column: xColumn, y_column: yColumn, kind },
     "Could not compare the borehole locations."
   );

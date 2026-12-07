@@ -10,7 +10,8 @@ Kept in one module on purpose:
   evidence_for_ai      the compact, verified package sent to the AI
   run_query            filter, group, aggregate and sort (for the Data Explorer and the AI)
   apply_transforms     saved cleaning and shaping steps, applied in order
-  detect / calculate   elevation and borehole-coordinate helpers
+  calculate_elevation  collar minus water, placed directly after the water column
+  borehole_distances   one table per borehole, nearest first
   page_table           one page of rows, with headings and their Excel column letters
   export_csv / excel / json   the same rows in each format
 """
@@ -36,6 +37,7 @@ PREVIEW_ROWS = 10
 MAX_PAGE_SIZE = 500
 TOP_VALUES = 5
 MAX_TEXT_COLUMNS_DETAILED = 30
+MAX_COORDINATE_POINTS = 500
 
 # Parsed files are kept briefly so paging through a big sheet does not re-read it every time.
 _CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
@@ -659,7 +661,7 @@ def apply_transform(frame: pd.DataFrame, step: dict) -> pd.DataFrame:
         return result
 
     if op == "calculate_elevation":
-        return calculate_elevation(frame, step["collar_column"], step["water_column"], step.get("new_column", "Groundwater_Elevation"))
+        return calculate_elevation(frame, step["collar_column"], step["water_column"], step.get("new_column", "Elevation"))
 
     raise ValueError(f"Unknown step: {op}")
 
@@ -697,8 +699,8 @@ def detect_elevation_columns(frame: pd.DataFrame) -> dict:
 def calculate_elevation(frame: pd.DataFrame, collar_column: str, water_column: str, new_column: str = "Elevation") -> pd.DataFrame:
     """
     Adds new_column = collar minus water, placed directly after the water column.
-    A row with a missing value in either column is left blank. If a column with
-    new_column already exists, it is replaced and moved to the new position.
+    A row with a missing value in either column is left blank. If a column named new_column
+    already exists, it is replaced and moved to the new position.
     """
     collar = _column(frame, collar_column)
     water = _column(frame, water_column)
@@ -720,6 +722,7 @@ def calculate_elevation(frame: pd.DataFrame, collar_column: str, water_column: s
     result.insert(position, new_column, collar_values - water_values)
     return result
 
+
 # -------------------------------------------------------------- coordinates
 
 LAT_PATTERN = re.compile(r"(?<![a-z])lat(itude)?(?![a-z])", re.IGNORECASE)
@@ -727,8 +730,6 @@ LON_PATTERN = re.compile(r"(?<![a-z])(lon|lng|long|longitude)(?![a-z])", re.IGNO
 EASTING_PATTERN = re.compile(r"(?<![a-z])east(ing)?(?![a-z])", re.IGNORECASE)
 NORTHING_PATTERN = re.compile(r"(?<![a-z])north(ing)?(?![a-z])", re.IGNORECASE)
 ID_PATTERN = re.compile(r"hole|borehole|(?<![a-z])bh(?![a-z])|well|site|station", re.IGNORECASE)
-
-MAX_COORDINATE_POINTS = 500
 
 
 def detect_coordinate_columns(frame: pd.DataFrame) -> dict:
@@ -753,12 +754,12 @@ def _haversine_m(lat1, lon1, lat2, lon2):
     return radius * 2 * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
 
 
-def borehole_distances(frame: pd.DataFrame, id_column: str, x_column: str, y_column: str, kind: str = "latlon", nearest_only: bool = True) -> dict:
+def borehole_distances(frame: pd.DataFrame, id_column: str, x_column: str, y_column: str, kind: str = "latlon") -> dict:
     """
-    Distances in metres between boreholes (one point per row). kind="latlon" treats x/y as
-    longitude/latitude; kind="projected" treats them as already in metres (e.g. UTM).
-    nearest_only=True returns each borehole's nearest neighbour instead of every pair,
-    which keeps the result small however many boreholes there are.
+    One table per borehole: every other borehole with its distance in metres, nearest first.
+    Each borehole appears once in each table, and never in its own table.
+    kind="latlon": x/y are longitude/latitude.
+    kind="projected": x/y are already in metres (for example UTM Easting/Northing).
     """
     id_col = _column(frame, id_column)
     x_col = _column(frame, x_column)
@@ -775,7 +776,7 @@ def borehole_distances(frame: pd.DataFrame, id_column: str, x_column: str, y_col
     if len(points) > MAX_COORDINATE_POINTS:
         raise ValueError(f"Too many points ({len(points)}); filter to under {MAX_COORDINATE_POINTS} first.")
 
-    ids = points[id_col].astype(str).tolist()
+    ids = points[id_col].astype(str).str.strip().tolist()
     x = points[x_col].to_numpy(dtype=float)
     y = points[y_col].to_numpy(dtype=float)
     n = len(ids)
@@ -787,23 +788,16 @@ def borehole_distances(frame: pd.DataFrame, id_column: str, x_column: str, y_col
         def distance(i: int, j: int) -> float:
             return float(np.hypot(x[i] - x[j], y[i] - y[j]))
 
-    if nearest_only:
-        pairs = []
+    tables = []
 
-        for i in range(n):
-            best = min((j for j in range(n) if j != i), key=lambda j: distance(i, j))
-            pairs.append({"hole": ids[i], "nearest_hole": ids[best], "distance_m": round(distance(i, best), 2)})
+    for i in range(n):
+        neighbours = sorted(
+            ({"hole": ids[j], "distance_m": round(distance(i, j), 2)} for j in range(n) if j != i),
+            key=lambda row: row["distance_m"],
+        )
+        tables.append({"hole": ids[i], "x": float(x[i]), "y": float(y[i]), "neighbours": neighbours})
 
-        pairs.sort(key=lambda row: row["distance_m"])
-        return {"unit": "metres", "count": n, "pairs": pairs}
-
-    pairs = [
-        {"hole_a": ids[i], "hole_b": ids[j], "distance_m": round(distance(i, j), 2)}
-        for i in range(n)
-        for j in range(i + 1, n)
-    ]
-    pairs.sort(key=lambda row: row["distance_m"])
-    return {"unit": "metres", "count": n, "pairs": pairs}
+    return {"unit": "metres", "count": n, "tables": tables}
 
 
 # -------------------------------------------------------------------- paging
