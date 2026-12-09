@@ -58,7 +58,7 @@ import { SectionsPage } from "./components/SectionsPage";
 import { DataExplorer } from "./components/DataExplorer";
 import { isTableFile } from "../lib/dataExplorer";
 import { isSectionFile } from "../lib/sections";
-import { takeExplorerAttachment, type ExplorerAttachment } from "../lib/explorerHandoff";
+import { takeExplorerAttachment, type ExplorerItem } from "../lib/explorerHandoff";
 
 
 import {
@@ -415,8 +415,8 @@ export default function Home() {
   const [sectionPick, setSectionPick] = useState<SectionPick>({});
   const [sectionsFor, setSectionsFor] = useState<{ id: string; name: string } | null>(null);
   const [explorerFileId, setExplorerFileId] = useState<string | null>(null);
-  const [explorerAttachment, setExplorerAttachment] = useState<ExplorerAttachment | null>(null);
-  const [explorerOn, setExplorerOn] = useState<boolean[]>([]);
+  const [explorerItems, setExplorerItems] = useState<ExplorerItem[]>([]);
+  const hasExplorerData = explorerItems.some((item) => item.on);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -624,33 +624,31 @@ export default function Home() {
     }
   }
 
-  // The Data Explorer hands over its prepared data when the user returns to the chat.
+  // Each Back to chat from the Data Explorer adds its prepared data to this chat.
   useEffect(() => {
     if (activePage !== "AI Geologist") return;
 
     const handed = takeExplorerAttachment();
 
-    if (handed) {
-      setExplorerAttachment(handed);
-      setExplorerOn(handed.parts.map(() => true));
-    }
+    if (!handed) return;
+
+    const added = handed.parts.map((part, index) => ({
+      ...part,
+      id: `${handed.createdAt}-${index}`,
+      source: `${handed.fileName} · ${handed.sheet}`,
+      on: true,
+    }));
+
+    setExplorerItems((previous) => [...previous, ...added]);
   }, [activePage]);
 
-  /** The Data Explorer parts the user has switched on, as text placed in front of the question. */
-  function explorerAttachmentText(): string {
-    if (!explorerAttachment) return "";
+  /** The switched-on Data Explorer tables, sent to the backend as a JSON list. */
+  function explorerContextJson(): string {
+    const on = explorerItems
+      .filter((item) => item.on)
+      .map((item) => ({ source: item.source, title: item.title, text: item.text }));
 
-    const parts = explorerAttachment.parts.filter((_, index) => explorerOn[index]);
-
-    if (!parts.length) return "";
-
-    const body = parts.map((part) => `### ${part.title}\n${part.text}`).join("\n\n");
-
-    return (
-      `\n\n[Data Explorer data from "${explorerAttachment.fileName}", sheet "${explorerAttachment.sheet}". ` +
-      "Answer from these tables only, and say when a value is not in them.]\n" +
-      body
-    );
+    return JSON.stringify(on);
   }
 
   async function analyzeFiles(event?: FormEvent) {
@@ -667,7 +665,7 @@ export default function Home() {
 
     const prompt = question.trim();
 
-    if (!files.length) {
+    if (!files.length && !hasExplorerData) {
       setAnalysisError(
         "Attach at least one dataset with + Add Dataset before asking a question."
       );
@@ -741,7 +739,8 @@ export default function Home() {
 
     const formData = new FormData();
 
-    formData.append("question", `${prompt}${explorerAttachmentText()}`);
+    formData.append("question", prompt);
+    formData.append("explorer_context", explorerContextJson());
     formData.append("history", JSON.stringify(history));
 
     const wholeFileIds: string[] = [];
@@ -913,6 +912,25 @@ export default function Home() {
    * The analysis UUID is sent as analysis_id by generateCharts().
    * The analysis must already exist in Supabase.
    */
+  /** The current chat's id. If there is no chat yet, an empty one is created first. */
+  async function ensureChat(): Promise<string> {
+    if (conversationId) return conversationId;
+
+    const saved = await saveAnalysis({
+      title: "New chat",
+      projectId: selectedProjectId || null,
+      fileIds: [],
+      prompt: "New chat",
+      result: "",
+      model: null,
+      results: [],
+    });
+
+    setConversationId(saved.analysisId);
+    setDataVersion((version) => version + 1);
+    return saved.analysisId;
+  }
+
   async function handleGenerateCharts() {
     if (
       isGeneratingCharts ||
@@ -930,13 +948,6 @@ export default function Home() {
       return;
     }
 
-    if (!conversationId) {
-      setVisualizationError(
-        "This analysis has not been saved yet. Run an analysis first, then generate charts."
-      );
-      return;
-    }
-
     if (!files.length) {
       setVisualizationError(
         "Please attach at least one dataset before generating charts."
@@ -950,7 +961,8 @@ export default function Home() {
     setVisualizationResults([]);
 
     try {
-      const result = await generateCharts(conversationId, files);
+      const chatId = await ensureChat();
+      const result = await generateCharts(chatId, files);
 
       if (!result || result.success !== true) {
         throw new Error(
@@ -1040,6 +1052,7 @@ export default function Home() {
     openToken.current += 1;
 
     setConversationId(null);
+    setExplorerItems([]);
     setSectionPick({});
     setSectionsFor(null);
     setMessages([]);
@@ -2194,15 +2207,15 @@ export default function Home() {
                           <button
                             type="button"
                             className="secondary-button"
-                            onClick={() => {
-                              if (!conversationId) {
+                            onClick={async () => {
+                              try {
+                                await ensureChat();
+                                setProjectPopoverOpen((open) => !open);
+                              } catch (error) {
                                 setAnalysisError(
-                                  "This chat has not been saved yet, so it cannot be added to a project. Check for a red message about saving, or ask another question."
+                                  error instanceof Error ? error.message : "Could not start a chat."
                                 );
-                                return;
                               }
-
-                              setProjectPopoverOpen((open) => !open);
                             }}
                             disabled={
                               messages.length === 0 ||
@@ -2239,12 +2252,11 @@ export default function Home() {
                               chatLoading ||
                               filesLoading ||
                               !files.length ||
-                              !conversationId ||
                               !sessionReady
                             }
                             title={
                               !conversationId
-                                ? "Run and save an analysis first"
+                                ? "A new chat will be created for these charts"
                                 : !files.length
                                   ? "Attach a dataset first"
                                   : "Generate charts from your saved analysis"
@@ -2574,7 +2586,7 @@ export default function Home() {
                         </div>
                       )}
 
-                      {explorerAttachment && (
+                      {explorerItems.length > 0 && (
                         <div
                           style={{
                             width: "min(100%, 860px)",
@@ -2589,45 +2601,50 @@ export default function Home() {
                         >
                           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                             <strong>
-                              Data Explorer: {explorerAttachment.fileName} · {explorerAttachment.sheet}
+                              Data Explorer data in this chat ({explorerItems.filter((item) => item.on).length} of{" "}
+                              {explorerItems.length} on)
                             </strong>
 
                             <button
                               type="button"
                               className="secondary-button"
                               style={{ marginLeft: "auto", padding: "3px 9px", fontSize: 11 }}
-                              onClick={() => {
-                                setExplorerAttachment(null);
-                                setExplorerOn([]);
-                              }}
+                              onClick={() => setExplorerItems([])}
                             >
-                              Remove
+                              Clear all
                             </button>
                           </div>
 
-                          {explorerAttachment.parts.map((part, index) => (
-                            <label
-                              key={index}
-                              style={{ display: "flex", gap: 8, alignItems: "flex-start", cursor: "pointer" }}
-                            >
+                          {explorerItems.map((item) => (
+                            <div key={item.id} style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
                               <input
                                 type="checkbox"
-                                checked={Boolean(explorerOn[index])}
+                                checked={item.on}
                                 onChange={(event) =>
-                                  setExplorerOn((previous) =>
-                                    previous.map((value, position) => (position === index ? event.target.checked : value))
+                                  setExplorerItems((previous) =>
+                                    previous.map((other) =>
+                                      other.id === item.id ? { ...other, on: event.target.checked } : other
+                                    )
                                   )
                                 }
                                 style={{ marginTop: 2 }}
                               />
-                              <span>
-                                {part.title}
+                              <span style={{ flex: 1 }}>
+                                {item.source}: {item.title}
                                 <small style={{ display: "block", color: "var(--muted)" }}>
-                                  {part.rows_included.toLocaleString()} of {part.rows_total.toLocaleString()} rows
-                                  {part.truncated ? " · shortened to fit the AI's limit" : ""}
+                                  {item.rows_included.toLocaleString()} of {item.rows_total.toLocaleString()} rows
+                                  {item.truncated ? " · shortened to fit the AI's limit" : ""}
                                 </small>
                               </span>
-                            </label>
+                              <button
+                                type="button"
+                                aria-label="Remove"
+                                onClick={() => setExplorerItems((previous) => previous.filter((other) => other.id !== item.id))}
+                                style={{ background: "none", border: "none", color: "inherit", cursor: "pointer" }}
+                              >
+                                ×
+                              </button>
+                            </div>
                           ))}
                         </div>
                       )}
@@ -2714,7 +2731,7 @@ export default function Home() {
                               isGeneratingCharts ||
                               chatLoading ||
                               filesLoading ||
-                              !files.length ||
+                              (!files.length && !hasExplorerData) ||
                               !question.trim()
                             }
                           >

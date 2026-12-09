@@ -8,6 +8,7 @@ import {
   addTransform,
   clearTransforms,
   downloadTable,
+  buildChatAttachment,
   getCoordinateCandidates,
   getDistances,
   getProfile,
@@ -30,6 +31,7 @@ import { inputStyle, messageOf, muted, useLoad } from "./viewKit";
 import { ColumnChecklist } from "./ColumnChecklist";
 import { SelectableTable } from "./SelectableTable";
 import { DistanceTables } from "./DistanceTables";
+import { saveExplorerAttachment } from "../../lib/explorerHandoff";
 
 /**
  * Data Explorer: browse, clean, shape and derive from the real rows of a CSV or Excel file.
@@ -147,6 +149,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
   const [coordKind, setCoordKind] = useState<"latlon" | "projected">("latlon");
   const [distances, setDistances] = useState<DistanceResult | null>(null);
   const [coordBusy, setCoordBusy] = useState(false);
+  const [sending, setSending] = useState(false);
 
   const file = files.find((item) => item.id === fileId);
 
@@ -429,6 +432,38 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
     }
   }
 
+  // Hands the viewed rows and the distance tables to the chat, then returns to it.
+  async function backToChat() {
+    if (!table || !query.sheet) {
+      onBack();
+      return;
+    }
+
+    setSending(true);
+    setError("");
+
+    try {
+      const settings =
+        distances && coordIdColumn && xColumn && yColumn
+          ? { id_column: coordIdColumn, x_column: xColumn, y_column: yColumn, kind: coordKind }
+          : null;
+
+      const result = await buildChatAttachment(fileId, query, settings);
+
+      saveExplorerAttachment({
+        fileName: file?.name ?? "",
+        sheet: result.sheet,
+        createdAt: new Date().toISOString(),
+        parts: result.parts,
+      });
+
+      onBack();
+    } catch (failure) {
+      setError(messageOf(failure, "Could not prepare the data for the chat."));
+      setSending(false);
+    }
+  }
+
   return (
     <div className="surface" style={{ padding: 24, display: "grid", gap: 14, alignContent: "start", minWidth: 0 }}>
       <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
@@ -437,8 +472,8 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
           <p style={{ ...muted, marginTop: 4 }}>Browse, clean, shape and derive from the real rows of your file.</p>
         </div>
 
-        <button className="primary-button" onClick={onBack}>
-          ← Back to chat
+        <button className="primary-button" onClick={backToChat} disabled={sending}>
+          {sending ? "Preparing…" : "← Back to chat"}
         </button>
       </div>
 

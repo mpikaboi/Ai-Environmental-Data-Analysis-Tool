@@ -41,3 +41,6 @@ export function takeExplorerAttachment(): ExplorerAttachment | null {
     return null;
   }
 }
+
+/** One attached part in the chat. Items accumulate across Back to chat visits. */
+export type ExplorerItem = ExplorerPart & { id: string; source: string; on: boolean };

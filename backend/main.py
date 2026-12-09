@@ -1138,6 +1138,55 @@ def parse_section_ids(raw: str) -> list:
     return ids
 
 
+MAX_EXPLORER_CONTEXT_CHARS = int(os.getenv("MAX_EXPLORER_CONTEXT_CHARS", "40000"))
+
+
+def parse_explorer_context(raw: str) -> list:
+    """
+    Data Explorer tables attached to the chat: a JSON list of {source, title, text}.
+    They count as a dataset, so a question can be asked with them alone.
+    """
+    try:
+        items = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="explorer_context must be a JSON list.")
+
+    if not isinstance(items, list) or len(items) > 50:
+        raise HTTPException(status_code=400, detail="explorer_context must be a list of at most 50 tables.")
+
+    cleaned = []
+    total = 0
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+
+        text = str(item.get("text", ""))
+
+        if not text.strip():
+            continue
+
+        total += len(text)
+
+        if total > MAX_EXPLORER_CONTEXT_CHARS:
+            raise HTTPException(
+                status_code=413,
+                detail="The attached Data Explorer tables are too large together. Untick some of them.",
+            )
+
+        title = str(item.get("title", ""))[:300]
+
+        cleaned.append({
+            "filename": str(item.get("source", "Data Explorer"))[:200],
+            "type": "data_explorer",
+            "table": title,
+            "extracted_text": f"### {title}\n{text}",
+            "note": "This table was prepared in the Data Explorer. Answer from it, and do not claim to have seen other rows.",
+        })
+
+    return cleaned
+
+
 @app.post("/analyze")
 async def analyze_files(
     question: Annotated[
@@ -1161,6 +1210,10 @@ async def analyze_files(
         Form(description="Saved files to use (whole sheet/document), as a JSON list of ids. "
                           "Content is read from storage, not re-uploaded.")
     ] = "[]",
+    explorer_context: Annotated[
+        str,
+        Form(description="Data Explorer tables attached to the chat, as a JSON list of {source, title, text}")
+    ] = "[]",
     user=Depends(get_current_user),
 ):
 
@@ -1173,8 +1226,9 @@ async def analyze_files(
     files = files or []
     chosen_sections = parse_section_ids(section_ids)
     saved_file_ids = parse_section_ids(file_ids)  # same "[...] of strings" shape, reused here
+    explorer_items = parse_explorer_context(explorer_context)
 
-    if not files and not chosen_sections and not saved_file_ids:
+    if not files and not chosen_sections and not saved_file_ids and not explorer_items:
         raise HTTPException(
             status_code=400,
             detail="Please choose file sections or saved data, or upload a file."
@@ -1275,6 +1329,9 @@ async def analyze_files(
     if chosen_sections:
         file_data.extend(load_sections_for_ai(user.id, chosen_sections))
 
+    # Data Explorer tables attached to the chat
+    file_data.extend(explorer_items)
+
     # Prepare AI context (file data + earlier conversation + new question)
     chat_history = trim_history(parse_history(history))
 
@@ -1297,7 +1354,12 @@ async def analyze_files(
         "files_analysed": len(file_data),
         # What the AI was actually given: whole files that were uploaded, and chosen sections
         "context": {
-            "whole_files": [item.get("filename", "") for item in file_data if "sections_included" not in item],
+            "whole_files": [
+                item.get("filename", "")
+                for item in file_data
+                if "sections_included" not in item and item.get("type") != "data_explorer"
+            ],
+            "explorer_tables": [item.get("table", "") for item in file_data if item.get("type") == "data_explorer"],
             "sections": [title for item in file_data for title in item.get("sections_included", [])],
         },
         "analysis": ai_result["answer"],
