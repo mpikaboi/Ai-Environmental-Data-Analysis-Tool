@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type CSSProperties, type ReactNode } from "react";
-import { applyOperation, type OperationStep } from "../../lib/operations";
+import { calculateFormula } from "../../lib/formula";
 import { inputStyle, messageOf, muted } from "./viewKit";
 
 export type ToolId = "none" | "clean" | "elevation" | "coordinates";
@@ -29,8 +29,8 @@ const LIBRARY: Category[] = [
     id: "stats",
     label: "Statistical",
     functions: [
-      { name: "SUM", template: "SUM()", help: "Total (one column: whole-column total)" },
-      { name: "AVERAGE", template: "AVERAGE()", help: "Mean (one column: whole-column mean)" },
+      { name: "SUM", template: "SUM()", help: "Total (a column, block or cells)" },
+      { name: "AVERAGE", template: "AVERAGE()", help: "Mean (a column, block or cells)" },
       { name: "MEDIAN", template: "MEDIAN()", help: "Median" },
       { name: "MIN", template: "MIN()", help: "Smallest value" },
       { name: "MAX", template: "MAX()", help: "Largest value" },
@@ -78,8 +78,6 @@ const LIBRARY: Category[] = [
   },
 ];
 
-const TOOLS: { id: ToolId; label: string }[] = [];
-
 export function FormulasRibbon({
   tool,
   onTool,
@@ -110,9 +108,7 @@ export function FormulasRibbon({
   const [done, setDone] = useState("");
 
   const menuItems: FunctionInfo[] =
-    openMenu === "recent"
-      ? recent
-      : LIBRARY.find((category) => category.id === openMenu)?.functions ?? [];
+    openMenu === "recent" ? recent : LIBRARY.find((category) => category.id === openMenu)?.functions ?? [];
 
   function startFormula() {
     setExpression((current) => (current.trim() === "" ? "=" : current));
@@ -124,29 +120,33 @@ export function FormulasRibbon({
     setOpenMenu(null);
   }
 
-  function insertColumn(name: string) {
-    setExpression((current) => (current.trim() === "" ? "=" : current) + `[${name}]`);
+  function insertText(text: string) {
+    setExpression((current) => (current.trim() === "" ? "=" : current) + text);
   }
 
   async function apply() {
     const formula = expression.trim().replace(/^=/, "").trim();
 
     if (!formula) {
-      setError("Type a formula first, for example [Depth] * 0.3048.");
+      setError("Type a formula first, for example [Depth] * 0.3048 or A16 + B16.");
       return;
     }
 
-    const name = newName.trim() || "Formula result";
+    const name = newName.trim();
 
     setBusy(true);
     setError("");
     setDone("");
 
     try {
-      const step: OperationStep = { op: "formula", expression: formula, new_column: name };
-      await applyOperation(fileId, sheet, step);
-      setDone(`Applied: ${name} = ${formula}. The original file is unchanged.`);
-      onApplied();
+      const result = await calculateFormula(fileId, sheet, formula, name);
+
+      if (result.saved) {
+        setDone(`Column added: ${name || "Formula result"} = ${formula}. The original file is unchanged.`);
+        onApplied();
+      } else {
+        setDone(`Answer: ${formatAnswer(result.answer)}   (=${formula}). Nothing was added to the table.`);
+      }
     } catch (failure) {
       setError(messageOf(failure, "The formula could not be calculated."));
     } finally {
@@ -225,7 +225,7 @@ export function FormulasRibbon({
         />
         <input
           aria-label="Formula"
-          placeholder="=[Collar elevation] - [Water level]"
+          placeholder="=[Collar elevation] - [Water level]   or   =A16 + B16"
           value={expression}
           onChange={(event) => setExpression(event.target.value)}
           onKeyDown={(event) => event.key === "Enter" && apply()}
@@ -240,7 +240,7 @@ export function FormulasRibbon({
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
           <small style={muted}>Columns:</small>
           {columns.slice(0, 40).map((name) => (
-            <button key={name} type="button" onClick={() => insertColumn(name)} style={chip}>
+            <button key={name} type="button" onClick={() => insertText(`[${name}]`)} style={chip}>
               [{name}]
             </button>
           ))}
@@ -248,9 +248,19 @@ export function FormulasRibbon({
         </div>
       )}
 
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+        <small style={muted}>Cells and blocks:</small>
+        {["A16", "A2:A10", "16:16", "A:A"].map((reference) => (
+          <button key={reference} type="button" onClick={() => insertText(reference)} style={chip}>
+            {reference}
+          </button>
+        ))}
+      </div>
+
       <small style={muted}>
-        Python calculates every row. Use [Column name] for headers, or an Excel letter such as B. SUM([x]) gives one total for the
-        whole column. The original file is never changed.
+        A formula that uses only cells or blocks (such as A16 + B16 or SUM(A2:A10)) gives one answer. A formula that uses
+        a column (such as [Pb ppm] / 1000) adds a new column with a result for every row. Row numbers follow the sheet's
+        stored order, not the current sort. The original file is never changed.
       </small>
 
       {error && (
@@ -258,9 +268,15 @@ export function FormulasRibbon({
           {error}
         </div>
       )}
-      {done && <small style={{ ...muted, color: "#39b9b2" }}>{done}</small>}
+      {done && <small style={{ ...muted, color: "#39b9b2", fontSize: 13 }}>{done}</small>}
     </section>
   );
+}
+
+function formatAnswer(value: number | string | null): string {
+  if (value === null) return "blank";
+  if (typeof value === "number") return value.toLocaleString(undefined, { maximumFractionDigits: 6 });
+  return String(value);
 }
 
 function Group({ title, children }: { title: string; children: ReactNode }) {
@@ -297,7 +313,7 @@ function RibbonButton({
 }
 
 const themeCss = `
-  .formulas-ribbon { --fr-bg: transparent; --fr-fg: inherit; --fr-menu: #0f1d24; --fr-border: rgba(255, 255, 255, 0.14); }
+  .formulas-ribbon { --fr-menu: #0f1d24; --fr-border: rgba(255, 255, 255, 0.14); }
   @media (prefers-color-scheme: light) {
     .formulas-ribbon { --fr-menu: #ffffff; --fr-border: rgba(0, 0, 0, 0.14); }
   }

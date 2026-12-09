@@ -7,6 +7,9 @@ stored file, calculated by Python, never from an AI summary.
 from __future__ import annotations
 
 import json
+import os
+
+import pandas as pd
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
@@ -388,6 +391,67 @@ def distances(body: DistanceRequest, user=Depends(get_current_user)):
 
 # ------------------------------------------------------------ chat attachments
 
+ATTACHMENT_MAX_CHARS = int(os.getenv("ATTACHMENT_MAX_CHARS", "40000"))
+
+
+def view_rows(frame: pd.DataFrame, search: str = "", sort: str = "", descending: bool = False, filters: list | None = None) -> pd.DataFrame:
+    """The rows the Data Explorer is showing: after filters, search and sort (all rows, not one page)."""
+    return data_engine.view_rows(frame, search, sort, descending, filters)
+
+
+def _limited_csv(frame: pd.DataFrame, title: str, max_chars: int) -> dict:
+    """
+    A title, then as many whole CSV rows as fit in max_chars. The result says how many rows
+    were included, so the AI never claims to have seen rows that were left out.
+    """
+    total = int(len(frame))
+    columns = ", ".join(str(column) for column in frame.columns)
+    header = f"{title}\nTotal rows: {total}. Columns: {columns}\n"
+    budget = max(0, max_chars - len(header))
+    csv_text = frame.to_csv(index=False).rstrip("\n")
+
+    if len(csv_text) <= budget:
+        included = total
+        body = csv_text
+    else:
+        body = csv_text[:budget]
+        body = body[: body.rfind("\n")] if "\n" in body else ""
+        included = body.count("\n")
+
+    return {
+        "title": title,
+        "rows_total": total,
+        "rows_included": included,
+        "truncated": included < total,
+        "text": header + body + (
+            f"\n[Showing {included} of {total} rows. The remaining rows were left out to fit the limit.]"
+            if included < total else ""
+        ),
+    }
+
+
+def table_attachment(frame: pd.DataFrame, title: str, max_chars: int = ATTACHMENT_MAX_CHARS) -> dict:
+    """The viewed rows as CSV text for the chat."""
+    return _limited_csv(frame, title, max_chars)
+
+
+def distance_attachment(result: dict, title: str, max_chars: int = ATTACHMENT_MAX_CHARS) -> dict:
+    """The borehole distance tables flattened to one row per pair, for the chat."""
+    rows = [
+        {
+            "Borehole": table["hole"],
+            "X": table["x"],
+            "Y": table["y"],
+            "Nearest borehole": neighbour["hole"],
+            "Distance (m)": neighbour["distance_m"],
+        }
+        for table in result["tables"]
+        for neighbour in table["neighbours"]
+    ]
+    frame = pd.DataFrame(rows, columns=["Borehole", "X", "Y", "Nearest borehole", "Distance (m)"])
+    return _limited_csv(frame, title, max_chars)
+
+
 class DistanceSettings(BaseModel):
     id_column: str
     x_column: str
@@ -455,3 +519,67 @@ class SelectionRequest(BaseModel):
 def selection_stats(body: SelectionRequest, user=Depends(get_current_user)):
     """Statistics for the selected cells. The browser sends the selected values; Python calculates them and nothing is stored."""
     return data_engine.selection_statistics(body.rows)
+
+
+
+# ------------------------------------------------------------ quick arithmetic
+
+try:
+    from .quick_calc import quick_calculation
+except ImportError:
+    from quick_calc import quick_calculation
+
+
+class QuickRequest(BaseModel):
+    values: list = Field(default_factory=list)
+    operation: str
+
+
+@router.post("/quick-calc")
+def quick_calc(body: QuickRequest, user=Depends(get_current_user)):
+    """Quick arithmetic on the cells the user selected. Python calculates; nothing is stored."""
+    try:
+        return quick_calculation(body.values, body.operation)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+
+# ------------------------------------------------------------- formula answers
+
+try:
+    from .formula_engine import calculate as calculate_formula
+except ImportError:
+    from formula_engine import calculate as calculate_formula
+
+
+class FormulaRequest(BaseModel):
+    file_id: str
+    sheet: str = ""
+    expression: str
+    new_column: str = ""
+
+
+@router.post("/formula")
+def formula(body: FormulaRequest, user=Depends(get_current_user)):
+    """
+    A formula that uses only cells or blocks gives one answer, which is returned and not saved.
+    A formula that uses a whole column gives a new column, which is saved as a step.
+    """
+    tables, _ = _tables(body.file_id, user.id)
+    frame, name, _ = _cleaned_table(tables, body.sheet, body.file_id)
+
+    try:
+        answer = calculate_formula(frame, body.expression)
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(status_code=422, detail=f"The formula could not be calculated: {error}")
+
+    if answer["scalar"]:
+        return {"sheet": name, "answer": answer["value"], "saved": False}
+
+    step = {
+        "op": "formula",
+        "expression": body.expression,
+        "new_column": body.new_column.strip() or "Formula result",
+    }
+    saved = add_transform(TransformRequest(file_id=body.file_id, sheet=body.sheet, step=step), user)
+    return {"sheet": name, "answer": None, "saved": True, **saved}

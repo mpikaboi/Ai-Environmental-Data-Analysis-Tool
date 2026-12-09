@@ -823,7 +823,8 @@ def column_letter(position: int) -> str:
     return letters
 
 
-def _headings(frame: pd.DataFrame) -> list:
+def _headings(frame: pd.DataFrame, source: pd.DataFrame | None = None) -> list:
+    original = list(source.columns) if source is not None else list(frame.columns)
     """Each heading as Python reads it: its Excel column letter, its type and how many cells hold a value."""
     headings = []
 
@@ -836,7 +837,7 @@ def _headings(frame: pd.DataFrame) -> list:
             kind = "text"
 
         headings.append({
-            "letter": column_letter(position),
+            "letter": column_letter(original.index(column)),
             "name": str(column),
             "type": kind,
             "filled": int(frame[column].notna().sum()),
@@ -848,14 +849,48 @@ def _headings(frame: pd.DataFrame) -> list:
 def _filtered(frame: pd.DataFrame, search: str, sort: str, descending: bool, filters: list | None = None) -> pd.DataFrame:
     result = apply_filters(frame, filters or [])
 
-    if search.strip():
-        needle = search.strip().lower()
-        text = result.astype(str).apply(lambda column: column.str.lower().str.contains(needle, regex=False, na=False))
+    needle = search.strip()
+    matched = _column_named(result, needle) if needle else None
+
+    # Several names separated by commas: every name must be a column, or the text is searched as usual.
+    if matched is None and needle and "," in needle:
+        parts = [part.strip() for part in needle.split(",") if part.strip()]
+        found = [_column_named(result, part) for part in parts]
+
+        if parts and all(label is not None for label in found):
+            matched = list(dict.fromkeys(found))
+
+    if matched is not None:
+        # The search text names columns: return those columns only, for every row.
+        result = result[matched if isinstance(matched, list) else [matched]]
+    elif needle:
+        lowered = needle.lower()
+        text = result.astype(str).apply(lambda column: column.str.lower().str.contains(lowered, regex=False, na=False))
         result = result[text.any(axis=1)]
 
     if sort and sort in {str(column) for column in result.columns}:
         label = _column(result, sort)
-        result = result.sort_values(label, ascending=not descending, na_position="last", kind="stable")
+
+        def sort_key(value):
+            # Numbers first (numeric text counts as a number), then text. Blanks go last.
+            # Sorting this way means a column that mixes numbers and text cannot raise an error.
+            if value is None or (isinstance(value, str) and value.strip() == ""):
+                return (2, 0.0, "")
+            if not isinstance(value, str) and pd.isna(value):
+                return (2, 0.0, "")
+            try:
+                return (0, float(value), "")
+            except (TypeError, ValueError):
+                return (1, 0.0, str(value).lower())
+
+        keys = [sort_key(value) for value in result[label].tolist()]
+        filled = sorted((i for i, key in enumerate(keys) if key[0] != 2), key=lambda i: keys[i])
+        blank = [i for i, key in enumerate(keys) if key[0] == 2]
+
+        if descending:
+            filled.reverse()
+
+        result = result.iloc[filled + blank]
 
     return result
 
@@ -879,7 +914,7 @@ def page_table(
 
     return {
         "columns": [str(column) for column in result.columns],
-        "headings": _headings(result),
+        "headings": _headings(result, frame),
         "rows": json.loads(window.to_json(orient="values", date_format="iso", default_handler=str)),
         "first_row_number": start + 1,
         "page": page,
@@ -965,3 +1000,14 @@ def distance_attachment(result: dict, title: str, max_chars: int = ATTACHMENT_MA
     ]
     frame = pd.DataFrame(rows, columns=["Borehole", "X", "Y", "Nearest borehole", "Distance (m)"])
     return _limited_csv(frame, title, max_chars)
+
+
+def _column_named(frame: pd.DataFrame, name: str):
+    """The column whose name equals name (ignoring capitals and spaces at the ends), or None."""
+    wanted = name.strip().lower()
+
+    for label in frame.columns:
+        if str(label).strip().lower() == wanted:
+            return label
+
+    return None

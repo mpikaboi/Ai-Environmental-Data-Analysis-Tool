@@ -32,6 +32,8 @@ import { ColumnChecklist } from "./ColumnChecklist";
 import { SelectableTable, type Selection } from "./SelectableTable";
 import { OperationsDialog, type ActionId } from "./OperationsDialog";
 import { FormulasRibbon } from "./FormulasRibbon";
+import { ScrollbarTheme } from "./ThemedScrollbar";
+import { renameColumn, removeColumn } from "../../lib/columnActions";
 import { describeOperation, type OperationStep } from "../../lib/operations";
 import { DistanceTables } from "./DistanceTables";
 import { saveExplorerAttachment } from "../../lib/explorerHandoff";
@@ -478,6 +480,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
 
   return (
     <div className="surface" style={{ padding: 24, display: "grid", gap: 14, alignContent: "start", minWidth: 0 }}>
+            <ScrollbarTheme />
       <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
         <div>
           <h1 style={{ margin: 0, fontSize: 22, color: "#eef6f8" }}>Data Explorer</h1>
@@ -910,6 +913,24 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
           desc={query.desc}
           onSort={sortBy}
           onAction={(id, selection) => setAction({ id: id as ActionId, selection })}
+                  onExport={(format) =>
+            downloadTable(fileId, query, query.sheet || file?.name || "data", format).catch((failure) =>
+              setError(messageOf(failure, "Could not export the table."))
+            )
+          }
+          onSendToChat={() => {
+            backToChat();
+          }
+        }
+                  onSortDirection={(column, descending) => change({ sort: column, desc: descending })}
+          onRenameColumn={async (column, to) => {
+            await renameColumn(fileId, query.sheet, column, to);
+            afterOperation();
+          }}
+          onDeleteColumn={async (column) => {
+            await removeColumn(fileId, query.sheet, column);
+            afterOperation();
+          }}
         />
       )}
 

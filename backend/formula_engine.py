@@ -1,15 +1,19 @@
 """
 Excel-style formulas for the Data Explorer, calculated by Python.
 
-Refer to columns in square brackets, as Excel and DAX do:
-    [Collar elevation] - [Water level]
-    ROUND([Pb ppm] / 1000, 3)
-    IF([Depth] > 100, "Deep", "Shallow")
-    [Pb ppm] / SUM([Pb ppm])        (a whole-column total, used on every row)
+References:
+    [Collar elevation]        a whole column, by its header name
+    B                         a whole column, by its Excel letter
+    A16                       one cell (column A, row 16 of the sheet)
+    A2:A10                    a block of cells
+    A16:C20                   a rectangular block
+    16:16                     a whole row (row 16 across all columns)
+    A:A                       a whole column, by letter, as a block
 
-A bare capital letter refers to a column by its Excel letter (A, B, ... AA).
-Lower-case words are not column names, so use square brackets for those.
+A formula that uses only cells and blocks gives ONE answer (shown, not saved).
+A formula that uses a column gives a NEW COLUMN, calculated for every row (saved as a step).
 
+Blocks work inside: SUM, AVERAGE, MEDIAN, MIN, MAX, STDEV, COUNT.
 Supported: + - * / ^, comparisons (= <> < <= > >=), & for text, and these functions:
   Maths & Trig   ABS, ROUND, SQRT, LN, LOG10, EXP, POWER, MOD
   Statistical    SUM, AVERAGE, MEDIAN, MIN, MAX, COUNT, STDEV
@@ -18,9 +22,8 @@ Supported: + - * / ^, comparisons (= <> < <= > >=), & for text, and these functi
   Date & Time    YEAR, MONTH, DAY, DAYS
   Financial      PMT
 
-With one argument, SUM, AVERAGE, MEDIAN, MIN, MAX, COUNT and STDEV work over the whole
-column, and the result is used on every row. With several arguments, they work row by row.
-Nothing here can change the stored file. Python evaluates every row of the sheet.
+Row numbers refer to the sheet in its stored order (after cleaning steps), not the current
+sort or filter. Nothing here can change the stored file.
 """
 
 from __future__ import annotations
@@ -35,6 +38,10 @@ MAX_FORMULA_LENGTH = 500
 _TOKEN = re.compile(
     r"""
     (?P<space>\s+)
+  | (?P<range>\$?[A-Za-z]{1,3}\$?\d+:\$?[A-Za-z]{1,3}\$?\d+)(?![A-Za-z0-9_.])
+  | (?P<colrange>\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3})(?![A-Za-z0-9_.(])
+  | (?P<rowrange>\d+:\d+)(?![A-Za-z0-9_.])
+  | (?P<cellref>\$?[A-Za-z]{1,3}\$?\d+)(?![A-Za-z0-9_.])(?!\s*\()
   | (?P<number>\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)
   | (?P<text>"[^"]*")
   | (?P<ref>\[[^\]]+\])
@@ -45,9 +52,17 @@ _TOKEN = re.compile(
 )
 
 COMPARISONS = {"=", "<>", "<", "<=", ">", ">="}
+_ADDRESS = re.compile(r"^([A-Za-z]{1,3})(\d+)$")
 
 
-# ----------------------------------------------------------------- helpers
+class Range:
+    """A block of cells, such as A2:A10. Only the statistical functions accept one."""
+
+    def __init__(self, block: pd.DataFrame):
+        self.block = block
+
+
+# ----------------------------------------------------------------- tokens
 
 def _tokenize(source: str) -> list:
     tokens = []
@@ -67,40 +82,66 @@ def _tokenize(source: str) -> list:
     return tokens
 
 
-def _series(value, frame: pd.DataFrame) -> pd.Series:
-    if isinstance(value, pd.Series):
-        return value
+# -------------------------------------------------------------- addresses
 
-    return pd.Series(value, index=frame.index)
+def _address(text: str) -> tuple:
+    """'A16' -> ('A', 16). The $ signs used in Excel are ignored."""
+    match = _ADDRESS.match(text.replace("$", "").strip())
 
+    if not match:
+        raise ValueError(f'"{text}" is not a cell address such as A16.')
 
-def _numeric(value, frame: pd.DataFrame) -> pd.Series:
-    return pd.to_numeric(_series(value, frame), errors="coerce")
-
-
-def _text(value, frame: pd.DataFrame) -> pd.Series:
-    return _series(value, frame).fillna("").astype(str)
+    return match.group(1).upper(), int(match.group(2))
 
 
-def _plain(value, name: str) -> float:
-    if isinstance(value, pd.Series):
-        raise ValueError(f"{name} needs a plain number here, not a column.")
+def _letters_to_position(letters: str) -> int:
+    position = 0
 
-    return float(value)
+    for character in letters.upper():
+        position = position * 26 + (ord(character) - 64)
 
-
-def _need(args: list, count: int, name: str) -> None:
-    if len(args) < count:
-        raise ValueError(f"{name} needs {count} argument(s).")
+    return position - 1
 
 
-def _blank(series: pd.Series) -> pd.Series:
-    return series.isna() | (series.astype(str).str.strip() == "")
+def _column_position(frame: pd.DataFrame, letters: str) -> int:
+    position = _letters_to_position(letters)
+
+    if position < 0 or position >= len(frame.columns):
+        raise ValueError(f"There is no column {letters.upper()} in this sheet.")
+
+    return position
 
 
-def _scalar(value) -> float:
-    return float(value) if pd.notna(value) else np.nan
+def _row_position(frame: pd.DataFrame, row: int) -> int:
+    if row < 1 or row > len(frame):
+        raise ValueError(f"Row {row} is outside this sheet (rows 1 to {len(frame)}).")
 
+    return row - 1
+
+
+def _cell_value(frame: pd.DataFrame, letters: str, row: int):
+    return frame.iloc[_row_position(frame, row), _column_position(frame, letters)]
+
+
+def _block(frame: pd.DataFrame, first: str, second: str) -> Range:
+    letters1, row1 = _address(first)
+    letters2, row2 = _address(second)
+    c1, c2 = sorted((_column_position(frame, letters1), _column_position(frame, letters2)))
+    r1, r2 = sorted((row1, row2))
+    return Range(frame.iloc[_row_position(frame, r1): _row_position(frame, r2) + 1, c1:c2 + 1])
+
+
+def _row_block(frame: pd.DataFrame, first: str, second: str) -> Range:
+    r1, r2 = sorted((int(first), int(second)))
+    return Range(frame.iloc[_row_position(frame, r1): _row_position(frame, r2) + 1, :])
+
+
+def _column_block(frame: pd.DataFrame, first: str, second: str) -> Range:
+    c1, c2 = sorted((_column_position(frame, first), _column_position(frame, second)))
+    return Range(frame.iloc[:, c1:c2 + 1])
+
+
+# ---------------------------------------------------------------- helpers
 
 def _column_by_name(frame: pd.DataFrame, name: str) -> pd.Series:
     wanted = name.strip()
@@ -119,17 +160,45 @@ def _column_by_name(frame: pd.DataFrame, name: str) -> pd.Series:
 
 
 def _column_by_letter(frame: pd.DataFrame, letters: str) -> pd.Series:
-    position = 0
+    return frame.iloc[:, _column_position(frame, letters)]
 
-    for character in letters:
-        position = position * 26 + (ord(character) - 64)
 
-    position -= 1
+def _series(value, frame: pd.DataFrame) -> pd.Series:
+    if isinstance(value, Range):
+        raise ValueError("A block such as A2:A10 works inside SUM, AVERAGE, MEDIAN, MIN, MAX, STDEV or COUNT.")
 
-    if position >= len(frame.columns):
-        raise ValueError(f"There is no column {letters} in this sheet.")
+    if isinstance(value, pd.Series):
+        return value
 
-    return frame.iloc[:, position]
+    return pd.Series(value, index=frame.index)
+
+
+def _numeric(value, frame: pd.DataFrame) -> pd.Series:
+    return pd.to_numeric(_series(value, frame), errors="coerce")
+
+
+def _text(value, frame: pd.DataFrame) -> pd.Series:
+    return _series(value, frame).fillna("").astype(str)
+
+
+def _plain(value, name: str) -> float:
+    if isinstance(value, (pd.Series, Range)):
+        raise ValueError(f"{name} needs a single number here, not a column or block.")
+
+    return float(value)
+
+
+def _need(args: list, count: int, name: str) -> None:
+    if len(args) < count:
+        raise ValueError(f"{name} needs {count} argument(s).")
+
+
+def _blank(series: pd.Series) -> pd.Series:
+    return series.isna() | (series.astype(str).str.strip() == "")
+
+
+def _scalar(value) -> float:
+    return float(value) if pd.notna(value) else np.nan
 
 
 def _arithmetic(operator: str, left, right, frame: pd.DataFrame) -> pd.Series:
@@ -165,12 +234,31 @@ def _compare(left, right, operator: str, frame: pd.DataFrame) -> pd.Series:
     return results[operator]
 
 
-# --------------------------------------------------------------- functions
+# -------------------------------------------------------------- functions
 
 def _reduce(name: str, args: list, frame: pd.DataFrame, column_fn, row_fn):
-    """One argument: a whole-column result. Several arguments: a result for each row."""
+    """
+    Blocks and single cells: one answer over every value given.
+    One column: one answer over the whole column. Several columns: an answer for each row.
+    """
     if not args:
         raise ValueError(f"{name} needs at least one argument.")
+
+    no_columns = all(not isinstance(arg, pd.Series) for arg in args)
+
+    if any(isinstance(arg, Range) for arg in args) or no_columns:
+        parts = []
+
+        for arg in args:
+            if isinstance(arg, Range):
+                parts.append(pd.Series(arg.block.to_numpy().ravel(), dtype=object))
+            elif isinstance(arg, pd.Series):
+                parts.append(arg.astype(object))
+            else:
+                parts.append(pd.Series([arg], dtype=object))
+
+        combined = pd.to_numeric(pd.concat(parts, ignore_index=True), errors="coerce")
+        return _scalar(column_fn(combined))
 
     if len(args) == 1:
         return _scalar(column_fn(_numeric(args[0], frame)))
@@ -370,6 +458,8 @@ class _Evaluator:
         self.frame = frame
         self.tokens = tokens
         self.position = 0
+        # True once the formula uses a whole column. Cell and block references do not set it.
+        self.varies = False
 
     def _peek(self):
         if self.position < len(self.tokens):
@@ -464,7 +554,24 @@ class _Evaluator:
             return value[1:-1]
 
         if kind == "ref":
+            self.varies = True
             return _column_by_name(self.frame, value[1:-1])
+
+        if kind == "cellref":
+            letters, row = _address(value)
+            return _cell_value(self.frame, letters, row)
+
+        if kind == "range":
+            first, second = value.replace("$", "").split(":")
+            return _block(self.frame, first, second)
+
+        if kind == "colrange":
+            first, second = value.replace("$", "").split(":")
+            return _column_block(self.frame, first, second)
+
+        if kind == "rowrange":
+            first, second = value.split(":")
+            return _row_block(self.frame, first, second)
 
         if kind == "word":
             upper = value.upper()
@@ -475,12 +582,13 @@ class _Evaluator:
             if upper in ("TRUE", "FALSE"):
                 return upper == "TRUE"
 
-            if re.fullmatch(r"[A-Z]{1,3}", value):
-                return _column_by_letter(self.frame, value)
+            if re.fullmatch(r"[A-Z]{1,3}", upper):
+                self.varies = True
+                return _column_by_letter(self.frame, upper)
 
             raise ValueError(
-                f'"{value}" is not a column or a function. Write column names in [square brackets], '
-                "or use an Excel letter such as B."
+                f'"{value}" is not a column, cell or function. Write column names in [square brackets], '
+                "cells as A16, or blocks as A2:A10."
             )
 
         if value == "(":
@@ -511,8 +619,7 @@ class _Evaluator:
 
 # ------------------------------------------------------------------ public
 
-def evaluate(frame: pd.DataFrame, expression: str) -> pd.Series:
-    """Calculates one formula for every row of the sheet and returns the result as a column."""
+def _clean(expression: str) -> str:
     text = str(expression or "").strip()
 
     if text.startswith("="):
@@ -524,5 +631,57 @@ def evaluate(frame: pd.DataFrame, expression: str) -> pd.Series:
     if len(text) > MAX_FORMULA_LENGTH:
         raise ValueError(f"The formula is too long (limit {MAX_FORMULA_LENGTH} characters).")
 
-    value = _Evaluator(frame, _tokenize(text)).run()
-    return _series(value, frame).replace([np.inf, -np.inf], np.nan)
+    return text
+
+
+def _answer_value(value):
+    """A plain Python value for the answer: a number rounded for display, text, or None for blank."""
+    if value is None:
+        return None
+
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return round(float(value), 10)
+
+    return str(value)
+
+
+def calculate(frame: pd.DataFrame, expression: str) -> dict:
+    """
+    Calculates a formula.
+      scalar=True   the formula used only cells or blocks: value is the single answer.
+      scalar=False  the formula used a whole column: series is the result for every row.
+    """
+    text = _clean(expression)
+    evaluator = _Evaluator(frame, _tokenize(text))
+    value = evaluator.run()
+
+    if isinstance(value, Range):
+        raise ValueError("A block such as A2:A10 needs a function, for example SUM(A2:A10).")
+
+    if not evaluator.varies:
+        if isinstance(value, pd.Series):
+            value = value.iloc[0] if len(value) else None
+
+        return {"scalar": True, "value": _answer_value(value), "series": None}
+
+    series = _series(value, frame).replace([np.inf, -np.inf], np.nan)
+    return {"scalar": False, "value": None, "series": series}
+
+
+def evaluate(frame: pd.DataFrame, expression: str) -> pd.Series:
+    """Every row's result as a column. Used when a formula step is saved."""
+    answer = calculate(frame, expression)
+
+    if answer["scalar"]:
+        return pd.Series(answer["value"], index=frame.index)
+
+    return answer["series"]
