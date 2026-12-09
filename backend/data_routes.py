@@ -443,3 +443,15 @@ def chat_attachment(body: AttachmentRequest, user=Depends(get_current_user)):
         raise HTTPException(status_code=422, detail=str(error))
 
     return {"sheet": name, "parts": parts}
+
+
+# ------------------------------------------------------ selection statistics
+
+class SelectionRequest(BaseModel):
+    rows: list = Field(default_factory=list)
+
+
+@router.post("/selection-stats")
+def selection_stats(body: SelectionRequest, user=Depends(get_current_user)):
+    """Statistics for the selected cells. The browser sends the selected values; Python calculates them and nothing is stored."""
+    return data_engine.selection_statistics(body.rows)

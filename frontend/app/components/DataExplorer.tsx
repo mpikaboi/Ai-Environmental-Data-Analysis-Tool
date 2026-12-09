@@ -29,7 +29,10 @@ import {
 } from "../../lib/dataExplorer";
 import { inputStyle, messageOf, muted, useLoad } from "./viewKit";
 import { ColumnChecklist } from "./ColumnChecklist";
-import { SelectableTable } from "./SelectableTable";
+import { SelectableTable, type Selection } from "./SelectableTable";
+import { OperationsDialog, type ActionId } from "./OperationsDialog";
+import { FormulasRibbon } from "./FormulasRibbon";
+import { describeOperation, type OperationStep } from "../../lib/operations";
 import { DistanceTables } from "./DistanceTables";
 import { saveExplorerAttachment } from "../../lib/explorerHandoff";
 
@@ -96,7 +99,7 @@ function describeStep(step: TransformStep): string {
     case "calculate_elevation":
       return `Calculate "${step.new_column ?? "Elevation"}" = ${step.collar_column} − ${step.water_column}`;
     default:
-      return JSON.stringify(step);
+      return describeOperation(step as OperationStep);
   }
 }
 
@@ -122,6 +125,15 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
   const [summary, setSummary] = useState<SheetProfile[] | null>(null);
   const [showSummary, setShowSummary] = useState(false);
   const [exportFormat, setExportFormat] = useState<ExportFormat>("csv");
+  const [action, setAction] = useState<{ id: ActionId; selection: Selection } | null>(null);
+
+  // After a calculation, conversion or flag: reload the rows and refresh the saved steps list.
+  function afterOperation() {
+    reload();
+    getTransforms(fileId, query.sheet)
+      .then((result) => setTransformsList(result.transforms))
+      .catch(() => undefined);
+  }
 
   const [tool, setTool] = useState<Tool>("none");
   const [transforms, setTransformsList] = useState<TransformStep[]>([]);
@@ -517,23 +529,17 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
       {notice && <small style={{ ...muted, color: "#d6a536" }}>{notice}</small>}
 
       {table && (
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          <button className={tool === "none" ? "primary-button" : "secondary-button"} style={toolButton} onClick={() => setTool("none")}>
-            Browse
-          </button>
-          <button className={tool === "clean" ? "primary-button" : "secondary-button"} style={toolButton} onClick={() => setTool("clean")}>
-            Clean &amp; shape{transforms.length ? ` (${transforms.length})` : ""}
-          </button>
-          <button className={tool === "elevation" ? "primary-button" : "secondary-button"} style={toolButton} onClick={() => setTool("elevation")}>
-            Calculate elevation
-          </button>
-          <button className={tool === "coordinates" ? "primary-button" : "secondary-button"} style={toolButton} onClick={() => setTool("coordinates")}>
-            Compare locations
-          </button>
-          <button className="secondary-button" style={toolButton} onClick={toggleSummary}>
-            {showSummary ? "Hide column summary" : "Column summary"}
-          </button>
-        </div>
+        <FormulasRibbon
+          tool={tool}
+          onTool={setTool}
+          transformsCount={transforms.length}
+          showSummary={showSummary}
+          onToggleSummary={toggleSummary}
+          columns={table.columns}
+          fileId={fileId}
+          sheet={query.sheet}
+          onApplied={afterOperation}
+        />
       )}
 
       {/* ---------------------------------------------------------- Clean & shape */}
@@ -897,7 +903,29 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
 
       {!table && loading && <small style={muted}>Reading the file… a large file can take a minute.</small>}
 
-      {table && <SelectableTable table={table} sort={query.sort} desc={query.desc} onSort={sortBy} />}
+      {table && (
+        <SelectableTable
+          table={table}
+          sort={query.sort}
+          desc={query.desc}
+          onSort={sortBy}
+          onAction={(id, selection) => setAction({ id: id as ActionId, selection })}
+        />
+      )}
+
+      {table && action && (
+        <OperationsDialog
+          actionId={action.id}
+          selection={action.selection}
+          fileId={fileId}
+          sheet={query.sheet}
+          columns={table.columns}
+          onClose={() => setAction(null)}
+          onApplied={afterOperation}
+          onExportView={exportNow}
+          onSendToChat={backToChat}
+        />
+      )}
 
       {table && table.pages > 1 && (
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -930,7 +958,7 @@ const cell = (head: boolean) => ({
   maxWidth: 280,
   overflow: "hidden",
   textOverflow: "ellipsis",
-  ...(head ? { position: "sticky" as const, top: 0, background: "#0f1d24", zIndex: 1 } : {}),
+   ...(head ? { position: "sticky" as const, top: 0, background: "#0f1d24", color: "#eef6f8", zIndex: 1 } : {}),
 });
 
 const panelStyle = {

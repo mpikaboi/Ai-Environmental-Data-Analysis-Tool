@@ -29,6 +29,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+try:
+    from .data_operations import OPERATION_OPS, apply_operation, selection_statistics
+except ImportError:
+    from data_operations import OPERATION_OPS, apply_operation, selection_statistics
+
 TABLE_EXTENSIONS = {".csv", ".xlsx", ".xls"}
 
 # How much profile text one file may add to the AI request.
@@ -529,6 +534,7 @@ def run_query(frame: pd.DataFrame, plan: dict, max_rows: int = MAX_QUERY_ROWS) -
 TRANSFORM_OPS = {
     "drop_column", "drop_empty_columns", "rename_column", "drop_duplicates", "drop_empty_rows",
     "drop_rows_with_only", "fill_missing", "cast_type", "calculate_elevation",
+    "calculate", "convert_units", "running", "flag", "charge_balance", "hardness", "to_utm",
 }
 FILL_METHODS = {"mean", "median", "mode", "zero", "value"}
 CAST_TYPES = {"number", "text", "date"}
@@ -662,6 +668,9 @@ def apply_transform(frame: pd.DataFrame, step: dict) -> pd.DataFrame:
 
     if op == "calculate_elevation":
         return calculate_elevation(frame, step["collar_column"], step["water_column"], step.get("new_column", "Elevation"))
+
+    if op in OPERATION_OPS:
+        return apply_operation(frame, step)
 
     raise ValueError(f"Unknown step: {op}")
 
