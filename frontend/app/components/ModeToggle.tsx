@@ -1,10 +1,10 @@
 "use client";
 
-export type AssistantMode = "chat" | "calculator";
+export type AssistantMode = "chat" | "analytics";
 
 const options: { value: AssistantMode; label: string }[] = [
   { value: "chat", label: "Chat" },
-  { value: "calculator", label: "Calculator" },
+  { value: "analytics", label: "Analytics" },
 ];
 
 export function ModeToggle({

@@ -16,7 +16,7 @@ const scrollbarCss = `
   * { scrollbar-width: thin; scrollbar-color: var(--sb-thumb) var(--sb-track); }
 
   /* Chrome, Edge, Safari */
-  *::-webkit-scrollbar { width: 8px; height: 8px; }
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
   *::-webkit-scrollbar-track { background: var(--sb-track); border-radius: 999px; }
   *::-webkit-scrollbar-thumb {
     background: var(--sb-thumb);

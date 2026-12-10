@@ -129,14 +129,6 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
   const [exportFormat, setExportFormat] = useState<ExportFormat>("csv");
   const [action, setAction] = useState<{ id: ActionId; selection: Selection } | null>(null);
 
-  // After a calculation, conversion or flag: reload the rows and refresh the saved steps list.
-  function afterOperation() {
-    reload();
-    getTransforms(fileId, query.sheet)
-      .then((result) => setTransformsList(result.transforms))
-      .catch(() => undefined);
-  }
-
   const [tool, setTool] = useState<Tool>("none");
   const [transforms, setTransformsList] = useState<TransformStep[]>([]);
   const [cleanOp, setCleanOp] = useState("drop_column");
@@ -166,6 +158,14 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
   const [sending, setSending] = useState(false);
 
   const file = files.find((item) => item.id === fileId);
+
+  // After a calculation, conversion, flag, rename or delete: reload the rows and the saved steps.
+  function afterOperation() {
+    reload();
+    getTransforms(fileId, query.sheet)
+      .then((result) => setTransformsList(result.transforms))
+      .catch(() => undefined);
+  }
 
   // A different file: load its sheets (with what is already cleaned, and the saved view).
   useEffect(() => {
@@ -224,7 +224,11 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
         if (!current) return;
         setTable(result);
         if (result.skipped_steps.length) {
-          setNotice(`${result.skipped_steps.length} saved cleaning step(s) no longer apply and were skipped: ${result.skipped_steps.map((item) => item.reason).join("; ")}`);
+          setNotice(
+            `${result.skipped_steps.length} saved cleaning step(s) no longer apply and were skipped: ${result.skipped_steps
+              .map((item) => item.reason)
+              .join("; ")}`,
+          );
         } else {
           setNotice("");
         }
@@ -286,8 +290,12 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
     change({ sort: column, desc: query.sort === column ? !query.desc : false });
   }
 
+  /**
+   * Adds a filter from the two boxes. The first box takes any typed text, like the Value box.
+   * A name that is not a column is kept and reported by the table, so it can be removed with ×.
+   */
   function addFilter() {
-    const column = draft.column || table?.columns[0] || "";
+    const column = draft.column.trim();
     const needsValue = OPERATORS.find((item) => item.value === draft.op)?.needsValue ?? true;
 
     if (!column || (needsValue && draft.value.trim() === "")) return;
@@ -366,7 +374,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
         setNotice(
           removed > 0
             ? `${removed.toLocaleString()} row(s) deleted: they ${rule} ${step.columns.join(", ")}.`
-            : "No rows were deleted. Check the chosen columns, or try the other option."
+            : "No rows were deleted. Check the chosen columns, or try the other option.",
         );
       } else if (result.skipped_steps.length) {
         setNotice(`Some earlier steps no longer apply: ${result.skipped_steps.map((item) => item.reason).join("; ")}`);
@@ -421,7 +429,10 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
 
     try {
       await addElevation(fileId, query.sheet, collarColumn, waterColumn, name);
-      setTransformsList((previous) => [...previous, { op: "calculate_elevation", collar_column: collarColumn, water_column: waterColumn, new_column: name }]);
+      setTransformsList((previous) => [
+        ...previous,
+        { op: "calculate_elevation", collar_column: collarColumn, water_column: waterColumn, new_column: name },
+      ]);
       await reload();
       setNotice(`"${name}" = "${collarColumn}" − "${waterColumn}" for every row. Rows with a missing value are left blank.`);
     } catch (failure) {
@@ -478,9 +489,12 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
     }
   }
 
+  const operatorNeedsValue = OPERATORS.find((item) => item.value === draft.op)?.needsValue ?? true;
+
   return (
     <div className="surface" style={{ padding: 24, display: "grid", gap: 14, alignContent: "start", minWidth: 0 }}>
-            <ScrollbarTheme />
+      <ScrollbarTheme />
+
       <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
         <div>
           <h1 style={{ margin: 0, fontSize: 22, color: "#eef6f8" }}>Data Explorer</h1>
@@ -550,7 +564,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
       {tool === "clean" && (
         <div style={panelStyle}>
           <strong style={{ fontSize: 13 }}>Clean &amp; shape</strong>
-          <small style={muted}>Steps apply in order and are saved automatically — they are there next time you open this file.</small>
+          <small style={muted}>Steps apply in order and are saved automatically. They are there next time you open this file.</small>
 
           {transforms.length > 0 && (
             <div style={{ display: "grid", gap: 6 }}>
@@ -564,7 +578,12 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
                   </button>
                 </div>
               ))}
-              <button className="secondary-button" style={{ padding: "4px 10px", fontSize: 11, justifySelf: "start" }} disabled={cleanBusy} onClick={clearAllSteps}>
+              <button
+                className="secondary-button"
+                style={{ padding: "4px 10px", fontSize: 11, justifySelf: "start" }}
+                disabled={cleanBusy}
+                onClick={clearAllSteps}
+              >
                 Clear all steps
               </button>
             </div>
@@ -695,9 +714,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
       {tool === "coordinates" && (
         <div style={panelStyle}>
           <strong style={{ fontSize: 13 }}>Compare locations</strong>
-          <small style={muted}>
-            For each borehole, a table lists every other borehole with its distance in metres, nearest first.
-          </small>
+          <small style={muted}>For each borehole, a table lists every other borehole with its distance in metres, nearest first.</small>
 
           {!coordinates ? (
             <small style={muted}>Looking at the columns…</small>
@@ -752,9 +769,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
                 </button>
               </div>
 
-              {distances && (
-                <DistanceTables result={distances} labels={coordKind === "latlon" ? ["Lon", "Lat"] : ["E", "N"]} />
-              )}
+              {distances && <DistanceTables result={distances} labels={coordKind === "latlon" ? ["Lon", "Lat"] : ["E", "N"]} />}
             </>
           )}
         </div>
@@ -812,13 +827,21 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
 
       {table && (
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-          <select aria-label="Filter column" value={draft.column || table.columns[0]} onChange={(event) => setDraft({ ...draft, column: event.target.value })} style={inputStyle}>
+                    <input
+            aria-label="Filter column"
+            placeholder="Column name"
+            autoComplete="off"
+            value={draft.column}
+            onChange={(event) => setDraft({ ...draft, column: event.target.value })}
+            onKeyDown={(event) => event.key === "Enter" && addFilter()}
+            style={{ ...inputStyle, minWidth: 160 }}
+          />
+          <datalist id="filter-columns">
             {table.columns.map((column) => (
-              <option key={column} value={column}>
-                {column}
-              </option>
+              <option key={column} value={column} />
             ))}
-          </select>
+          </datalist>
+
           <select aria-label="Filter operator" value={draft.op} onChange={(event) => setDraft({ ...draft, op: event.target.value })} style={inputStyle}>
             {OPERATORS.map((item) => (
               <option key={item.value} value={item.value}>
@@ -826,7 +849,8 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
               </option>
             ))}
           </select>
-          {(OPERATORS.find((item) => item.value === draft.op)?.needsValue ?? true) && (
+
+          {operatorNeedsValue && (
             <input
               aria-label="Filter value"
               placeholder="Value"
@@ -836,6 +860,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
               style={{ ...inputStyle, minWidth: 120 }}
             />
           )}
+
           <button className="secondary-button" type="button" onClick={addFilter}>
             Add filter
           </button>
@@ -912,17 +937,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
           sort={query.sort}
           desc={query.desc}
           onSort={sortBy}
-          onAction={(id, selection) => setAction({ id: id as ActionId, selection })}
-                  onExport={(format) =>
-            downloadTable(fileId, query, query.sheet || file?.name || "data", format).catch((failure) =>
-              setError(messageOf(failure, "Could not export the table."))
-            )
-          }
-          onSendToChat={() => {
-            backToChat();
-          }
-        }
-                  onSortDirection={(column, descending) => change({ sort: column, desc: descending })}
+          onSortDirection={(column, descending) => change({ sort: column, desc: descending })}
           onRenameColumn={async (column, to) => {
             await renameColumn(fileId, query.sheet, column, to);
             afterOperation();
@@ -930,6 +945,15 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
           onDeleteColumn={async (column) => {
             await removeColumn(fileId, query.sheet, column);
             afterOperation();
+          }}
+          onAction={(id, selection) => setAction({ id: id as ActionId, selection })}
+          onExport={(format) =>
+            downloadTable(fileId, query, query.sheet || file?.name || "data", format).catch((failure) =>
+              setError(messageOf(failure, "Could not export the table.")),
+            )
+          }
+          onSendToChat={() => {
+            backToChat();
           }}
         />
       )}
@@ -979,7 +1003,7 @@ const cell = (head: boolean) => ({
   maxWidth: 280,
   overflow: "hidden",
   textOverflow: "ellipsis",
-   ...(head ? { position: "sticky" as const, top: 0, background: "#0f1d24", color: "#eef6f8", zIndex: 1 } : {}),
+  ...(head ? { position: "sticky" as const, top: 0, background: "#0f1d24", color: "#eef6f8", zIndex: 1 } : {}),
 });
 
 const panelStyle = {
