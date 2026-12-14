@@ -1,6 +1,12 @@
 # Replace the existing page_table function in backend/data_engine.py with the code below,
 # and add the column_letter helper directly above it.
 
+import json
+
+import pandas as pd
+
+MAX_PAGE_SIZE = 100
+
 
 def column_letter(position: int) -> str:
     """Excel column letter for a zero-based position: 0 -> A, 25 -> Z, 26 -> AA."""
@@ -26,6 +32,35 @@ def _headings(frame: pd.DataFrame) -> list:
         }
         for position, column in enumerate(frame.columns)
     ]
+
+
+def _filtered(
+    frame: pd.DataFrame,
+    search: str = "",
+    sort: str = "",
+    descending: bool = False,
+    filters: list | None = None,
+) -> pd.DataFrame:
+    """Return the frame after applying search, filters, and sorting."""
+    result = frame
+
+    if search:
+        matches = result.astype("string").apply(
+            lambda column: column.str.contains(search, case=False, na=False, regex=False)
+        )
+        result = result.loc[matches.any(axis=1)]
+
+    for item in filters or []:
+        if not isinstance(item, dict):
+            continue
+        column = item.get("column", item.get("name"))
+        if column in result.columns and "value" in item:
+            result = result.loc[result[column] == item["value"]]
+
+    if sort in result.columns:
+        result = result.sort_values(by=sort, ascending=not descending)
+
+    return result
 
 
 def page_table(

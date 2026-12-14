@@ -57,6 +57,7 @@ import {
 } from "../lib/sections";
 import { SectionsPage } from "./components/SectionsPage";
 import { DataExplorer } from "./components/DataExplorer";
+import { ChartStudio } from "./components/ChartStudio";
 import { isTableFile } from "../lib/dataExplorer";
 import { isSectionFile } from "../lib/sections";
 import { takeExplorerAttachment, type ExplorerItem } from "../lib/explorerHandoff";
@@ -1051,6 +1052,19 @@ export default function Home() {
     setAnalysisError("");
   }
 
+  /** Saves any chat files not yet stored, then returns the ids of all the chat's saved files. */
+  async function savedIdsForChat(): Promise<string[]> {
+    const pending = files.filter((file) => !savedFileIds.current.has(fileKey(file)));
+
+    if (pending.length) {
+      await storeFiles(pending, selectedProjectId || null, (key, id) => savedFileIds.current.set(key, id));
+    }
+
+    return files
+      .map((file) => savedFileIds.current.get(fileKey(file)))
+      .filter((id): id is string => Boolean(id));
+  }
+
   /** Attached files that are saved, so their sections can be listed. */
   const attachedSavedFiles = files.flatMap((file) => {
     const id = savedFileIds.current.get(fileKey(file));
@@ -1506,13 +1520,13 @@ export default function Home() {
             marginLeft: 0,
             marginRight: 0,
             overflowY:
-              activePage === "Analytics" || activePage === "Geological Maps" || activePage === "File Sections" || activePage === "Data Explorer"
+              isWorkspaceView || activePage === "Analytics" || activePage === "Geological Maps" || activePage === "File Sections" || activePage === "Data Explorer"
                 ? "auto"
                 : "hidden",
             overflowX: "hidden",
             overscrollBehaviorY: "contain",
             paddingBottom:
-              activePage === "Analytics" || activePage === "Geological Maps" || activePage === "File Sections" || activePage === "Data Explorer"
+              isWorkspaceView || activePage === "Analytics" || activePage === "Geological Maps" || activePage === "File Sections" || activePage === "Data Explorer"
                 ? 32
                 : 20,
           }}
@@ -2117,7 +2131,13 @@ export default function Home() {
                             padding: "10px 6px 14px 0",
                           }}
                         >
-                          <AnalyticsDashboard files={files} apiUrl={API_URL} onAddFiles={() => openDataPanelFrom(null)} />
+                          <ChartStudio
+                            chatFileIds={files
+                              .map((file) => savedFileIds.current.get(fileKey(file)))
+                              .filter((id): id is string => Boolean(id))}
+                            loadChatFiles={savedIdsForChat}
+                            onAttachToChat={attachStoredFileToChat}
+                          />
                         </div>
                       ) : (
                         <>

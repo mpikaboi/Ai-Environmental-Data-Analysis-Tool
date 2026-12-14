@@ -1,0 +1,108 @@
+import { API_URL } from "./config";
+import { authFetch, formatApiError } from "./authFetch";
+
+export type FieldKind = "numeric" | "datetime" | "categorical" | "text" | "empty";
+
+export type ChartType =
+  | "histogram"
+  | "scatter"
+  | "line"
+  | "bar"
+  | "heatmap"
+  | "box"
+  | "contour"
+  | "scatter3d"
+  | "surface"
+  | "mesh"
+  | "animated_scatter"
+  | "animated_3d"
+  | "animated_surface";
+
+export type Aggregate = "mean" | "median" | "sum" | "count" | "min" | "max";
+export type Camera = "isometric" | "top" | "front" | "side";
+
+export type SchemaField = {
+  name: string;
+  kind: FieldKind;
+  missing: number;
+  unique: number;
+  sample: string[];
+};
+
+export type FilterSpec = { column: string; op: string; value: string };
+
+export type ChartSpec = {
+  chart: ChartType;
+  x?: string;
+  y?: string;
+  z?: string;
+  time?: string;
+  colour?: string;
+  size?: string;
+  aggregate?: Aggregate;
+  bins?: number;
+  frames?: number;
+  theme?: "light" | "dark";
+  trendline?: boolean;
+  colourscale?: string;
+  camera?: Camera;
+  render_mode?: "points" | "surface";
+  columns?: string[];
+  row_start?: number;
+  row_end?: number;
+  filters?: FilterSpec[];
+};
+
+export type ChartResult = {
+  sheet: string;
+  figure: { data: unknown[]; layout: Record<string, unknown>; frames?: unknown[] };
+  stats: Record<string, string | number | null>[];
+  warnings: string[];
+  rows_used: number;
+  rows_total: number;
+  frames?: number;
+};
+
+export type ScientificRender = {
+  sheet: string;
+  png: string;
+  points: number;
+  mode: string;
+};
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+
+  try {
+    response = await authFetch(`${API_URL}${path}`, init ?? {});
+  } catch (error) {
+    throw new Error(`Could not reach the analysis backend (${error instanceof Error ? error.message : "unknown error"}).`);
+  }
+
+  const body = await response.json().catch(() => null);
+
+  if (!response.ok) throw new Error(formatApiError(body?.detail, "The chart could not be built."));
+
+  return body as T;
+}
+
+export function fetchSchema(fileId: string, sheet = "") {
+  const query = new URLSearchParams({ file_id: fileId, sheet });
+  return request<{ sheet: string; rows: number; fields: SchemaField[] }>(`/data/viz/schema?${query.toString()}`);
+}
+
+export function buildChart(fileId: string, sheet: string, spec: ChartSpec) {
+  return request<ChartResult>("/data/viz/chart", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ file_id: fileId, sheet, spec }),
+  });
+}
+
+export function renderScientific(fileId: string, sheet: string, spec: ChartSpec) {
+  return request<ScientificRender>("/data/viz/render3d", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ file_id: fileId, sheet, spec }),
+  });
+}

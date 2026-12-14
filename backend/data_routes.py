@@ -636,3 +636,62 @@ def borehole_row(
 
     return result
 
+
+# ------------------------------------------------------------ visualization
+
+try:
+    from .chart_builder import build_chart, detect_schema
+except ImportError:
+    from chart_builder import build_chart, detect_schema
+
+
+class ChartRequest(BaseModel):
+    file_id: str
+    sheet: str = ""
+    spec: dict = Field(default_factory=dict)
+
+
+@router.get("/viz/schema")
+def viz_schema(file_id: str, sheet: str = "", user=Depends(get_current_user)):
+    """The columns of the cleaned view, with their detected types."""
+    tables, _ = _tables(file_id, user.id)
+    frame, name, _ = _cleaned_table(tables, sheet, file_id)
+    return {"sheet": name, "rows": len(frame), "fields": detect_schema(frame)}
+
+
+@router.post("/viz/chart")
+def viz_chart(body: ChartRequest, user=Depends(get_current_user)):
+    """Builds one interactive chart from the cleaned view. Python does the calculation."""
+    tables, _ = _tables(body.file_id, user.id)
+    frame, name, _ = _cleaned_table(tables, body.sheet, body.file_id)
+
+    try:
+        result = build_chart(frame, body.spec)
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+    return {"sheet": name, **result}
+
+
+# ------------------------------------------------------- PyVista scientific render
+
+try:
+    from .pyvista_render import render_png
+except ImportError:
+    from pyvista_render import render_png
+
+
+@router.post("/viz/render3d")
+def viz_render3d(body: ChartRequest, user=Depends(get_current_user)):
+    """A PyVista off-screen render of the chosen points or surface, returned as a PNG."""
+    tables, _ = _tables(body.file_id, user.id)
+    frame, name, _ = _cleaned_table(tables, body.sheet, body.file_id)
+
+    try:
+        result = render_png(frame, body.spec)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=422, detail=f"PyVista could not render this view: {error}")
+
+    return {"sheet": name, **result}
