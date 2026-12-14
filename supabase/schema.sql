@@ -274,3 +274,163 @@ create policy "reports insert own" on storage.objects for insert to authenticate
 
 create policy "reports delete own" on storage.objects for delete to authenticated
   using (bucket_id = 'reports' and (storage.foldername(name))[1] = (select auth.uid())::text);
+
+-- =====================================================================
+-- Report hierarchy: chat summary -> task sub report -> project report
+-- (applied to the live project as migration "add_report_hierarchy")
+-- =====================================================================
+
+-- Chat -> task link, plus the chat summary the user reviews
+alter table public.analyses
+  add column if not exists task_id uuid references public.tasks(id) on delete set null,
+  add column if not exists summary text,
+  add column if not exists summary_updated_at timestamptz,
+  add column if not exists summary_approved_at timestamptz;
+
+create index if not exists analyses_task_idx on public.analyses (task_id);
+
+-- When the user cleared (ticked) the task
+alter table public.tasks
+  add column if not exists done_at timestamptz;
+
+-- Task sub reports and project reports. One row per generation; the newest row is current.
+-- source_ids: chat ids for a task report, task report ids for a project report.
+create table if not exists public.rollup_reports (
+  id          uuid primary key default gen_random_uuid(),
+  user_id     uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  project_id  uuid not null references public.projects(id) on delete cascade,
+  task_id     uuid references public.tasks(id) on delete cascade,
+  level       text not null check (level in ('task', 'project')),
+  title       text not null check (char_length(title) between 1 and 200),
+  body        text not null,
+  model       text,
+  source_ids  uuid[] not null default '{}',
+  created_at  timestamptz not null default now(),
+  check ((level = 'task') = (task_id is not null))
+);
+
+create index if not exists rollup_reports_project_idx on public.rollup_reports (project_id, level, created_at desc);
+create index if not exists rollup_reports_task_idx    on public.rollup_reports (task_id, created_at desc);
+create index if not exists rollup_reports_user_idx    on public.rollup_reports (user_id);
+
+alter table public.rollup_reports enable row level security;
+
+drop policy if exists "own rollup reports" on public.rollup_reports;
+create policy "own rollup reports" on public.rollup_reports for all to authenticated
+  using ((select auth.uid()) = user_id)
+  with check (
+    (select auth.uid()) = user_id
+    and exists (select 1 from public.projects p where p.id = project_id and p.user_id = (select auth.uid()))
+  );
+
+-- Chat-level period reports (applied as migration "allow_chat_level_rollup_reports")
+-- NOTE: the period columns (period, period_start, period_end) and their checks were added by the
+-- separate migration "periodic_reports_on_rollup"; add that SQL to this file too.
+alter table public.rollup_reports drop constraint if exists rollup_reports_level_check;
+alter table public.rollup_reports
+  add constraint rollup_reports_level_check check (level in ('chat', 'task', 'project'));
+
+alter table public.rollup_reports drop constraint if exists rollup_chat_needs_period_check;
+alter table public.rollup_reports
+  add constraint rollup_chat_needs_period_check check (level <> 'chat' or period <> 'on_completion');
+
+-- =====================================================================
+-- File sections: a stored file split into sections, and the sections each chat uses
+-- (applied to the live project as migration "add_file_sections")
+-- =====================================================================
+create table if not exists public.file_sections (
+  id          uuid primary key default gen_random_uuid(),
+  user_id     uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  file_id     uuid not null references public.files(id) on delete cascade,
+  position    integer not null check (position >= 1),
+  title       text not null,
+  kind        text not null default 'text',
+  preview     text not null default '',
+  text        text not null,
+  char_count  integer not null check (char_count >= 0),
+  created_at  timestamptz not null default now(),
+  unique (file_id, position)
+);
+
+create table if not exists public.chat_sections (
+  analysis_id uuid not null references public.analyses(id) on delete cascade,
+  section_id  uuid not null references public.file_sections(id) on delete cascade,
+  user_id     uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  primary key (analysis_id, section_id)
+);
+
+create index if not exists file_sections_user_idx    on public.file_sections (user_id);
+create index if not exists chat_sections_section_idx on public.chat_sections (section_id);
+create index if not exists chat_sections_user_idx    on public.chat_sections (user_id);
+
+alter table public.file_sections enable row level security;
+alter table public.chat_sections enable row level security;
+
+drop policy if exists "own file sections" on public.file_sections;
+create policy "own file sections" on public.file_sections for all to authenticated
+  using ((select auth.uid()) = user_id)
+  with check (
+    (select auth.uid()) = user_id
+    and exists (select 1 from public.files f where f.id = file_id and f.user_id = (select auth.uid()))
+  );
+
+drop policy if exists "own chat sections" on public.chat_sections;
+create policy "own chat sections" on public.chat_sections for all to authenticated
+  using ((select auth.uid()) = user_id)
+  with check (
+    (select auth.uid()) = user_id
+    and exists (select 1 from public.analyses a where a.id = analysis_id and a.user_id = (select auth.uid()))
+    and exists (select 1 from public.file_sections s where s.id = section_id and s.user_id = (select auth.uid()))
+  );
+
+
+-- =====================================================================
+-- File profiles: the Python statistics of a CSV/Excel file, saved so they are not recalculated
+-- (applied to the live project as migration "add_file_profiles")
+-- =====================================================================
+create table if not exists public.file_profiles (
+  file_id     uuid primary key references public.files(id) on delete cascade,
+  user_id     uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  profile     jsonb not null,
+  created_at  timestamptz not null default now()
+);
+
+create index if not exists file_profiles_user_idx on public.file_profiles (user_id);
+
+alter table public.file_profiles enable row level security;
+
+drop policy if exists "own file profiles" on public.file_profiles;
+create policy "own file profiles" on public.file_profiles for all to authenticated
+  using ((select auth.uid()) = user_id)
+  with check (
+    (select auth.uid()) = user_id
+    and exists (select 1 from public.files f where f.id = file_id and f.user_id = (select auth.uid()))
+  );
+
+
+-- =====================================================================
+-- Data Explorer state: cleaning/shaping steps and the current view, saved per file and
+-- sheet so the user's work is there whether or not they are signed in right now
+-- (applied to the live project as migration "add_data_explorer_state")
+-- =====================================================================
+create table if not exists public.file_sheet_state (
+  file_id      uuid not null references public.files(id) on delete cascade,
+  user_id      uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  sheet        text not null default '',
+  transforms   jsonb not null default '[]'::jsonb,
+  view         jsonb not null default '{}'::jsonb,
+  updated_at   timestamptz not null default now(),
+  primary key (file_id, sheet)
+);
+
+create index if not exists file_sheet_state_user_idx on public.file_sheet_state (user_id);
+
+alter table public.file_sheet_state enable row level security;
+
+drop policy if exists "own file sheet state" on public.file_sheet_state;
+create policy "own file sheet state" on public.file_sheet_state for all to authenticated
+  using ((select auth.uid()) = user_id)
+  with check (
+    (select auth.uid()) = user_id
+    and exists (select 1 from public.files f where f.id = file_id and f.user_id = (select auth.uid()))
+  );

@@ -76,7 +76,7 @@ def _safe_name(name: str) -> str:
     )
 
 
-def _load_dataframe(filename: str, content: bytes) -> pd.DataFrame:
+def _load_dataframe(filename: str, content: bytes, sheet: str | None = None) -> pd.DataFrame:
     """Load supported tabular file formats into pandas."""
 
     stream = io.BytesIO(content)
@@ -95,7 +95,7 @@ def _load_dataframe(filename: str, content: bytes) -> pd.DataFrame:
             return pd.read_csv(stream, encoding="latin-1")
 
     if suffix in {"xlsx", "xls"}:
-        return pd.read_excel(stream, sheet_name=0)
+        return pd.read_excel(stream, sheet_name=sheet if sheet is not None else 0)
 
     if suffix == "json":
         return pd.read_json(stream)
@@ -659,6 +659,8 @@ def generate_visualizations(
     filename: str,
     content: bytes,
     include_png_bytes: bool = False,
+    sheet: str | None = None,
+    label: str | None = None,
 ) -> dict[str, Any]:
     """
     Generate charts and descriptive metadata for one dataset.
@@ -678,6 +680,7 @@ def generate_visualizations(
         df = _load_dataframe(
             filename,
             content,
+            sheet,
         )
 
     if df.empty or len(df.columns) == 0:
@@ -710,7 +713,7 @@ def generate_visualizations(
 
     charts = _build_charts(
         df,
-        filename,
+        label or filename,
         include_png_bytes=include_png_bytes,
     )
 
@@ -723,7 +726,7 @@ def generate_visualizations(
         )
 
     return {
-        "dataset": _safe_name(filename),
+        "dataset": _safe_name(label or filename),
         "rows": int(len(df)),
         "columns": int(len(df.columns)),
         "numeric_columns": numeric,

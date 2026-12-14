@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   ChangeEvent,
   DragEvent,
@@ -11,11 +11,12 @@ import { AddToProject } from "./components/AddToProject";
 import { AuthScreen } from "./components/AuthScreen";
 import { renderMarkdownBlocks } from "./components/Markdown";
 import { ThemeToggle } from "./components/ThemeToggle";
+import { SliderTheme } from "./components/ThemedRange";
+import { ScrollbarTheme } from "./components/ThemedScrollbar";
 import { WorkspaceView } from "./components/WorkspaceViews";
 import { AnalyticsDashboard } from "./components/AnalyticsDashboard";
 import { GeoMapView } from "./components/GeoMapView";
 import { ModeToggle, type AssistantMode } from "./components/ModeToggle";
-import { CalculatorPanel } from "./components/CalculatorPanel";
 import { EarthGlobe } from "./components/EarthGlobe";
 import { WelcomeScreen } from "./components/WelcomeScreen";
 import { OrganizationBilling } from "./components/OrganizationBilling";
@@ -56,13 +57,13 @@ import {
 } from "../lib/sections";
 import { SectionsPage } from "./components/SectionsPage";
 import { DataExplorer } from "./components/DataExplorer";
+import { ChartStudio } from "./components/ChartStudio";
 import { isTableFile } from "../lib/dataExplorer";
+import { isSectionFile } from "../lib/sections";
+import { takeExplorerAttachment, type ExplorerItem } from "../lib/explorerHandoff";
 
 
-import {
-  generateCharts,
-  type VisualizationDataset,
-} from "../lib/visualizations";
+import type { VisualizationDataset } from "../lib/visualizations";
 
 type ChatMessage = {
   id: string;
@@ -74,10 +75,8 @@ type ChatMessage = {
 const navigation = [
   { name: "Overview", icon: "⌂", group: "WORKSPACE" },
   { name: "Projects", icon: "▦", group: "WORKSPACE" },
-  { name: "My Files", icon: "▤", group: "WORKSPACE" },
-  { name: "AI Geologist", icon: "✳", group: "INTELLIGENCE" },
-  { name: "Analytics", icon: "⌁", group: "INTELLIGENCE" },
-  { name: "Geological Maps", icon: "◎", group: "INTELLIGENCE" },
+  { name: "AI Geologist", label: "AI Analyst", icon: "✳", group: "INTELLIGENCE" },
+  { name: "Examine uploaded data", label: "Examine your uploaded Data", icon: "☰", group: "INTELLIGENCE", examine: true },
   { name: "Reports", icon: "▧", group: "OUTPUTS" },
 ];
 
@@ -119,227 +118,6 @@ function AnalysisReport({ content }: { content: string }) {
         and appropriate professional review.
       </div>
     </div>
-  );
-}
-
-/**
- * Displays charts returned by the FastAPI /visualize endpoint.
- *
- * The backend currently returns chart images as base64 strings.
- * If a chart has no inline image, the saved asset information is
- * displayed instead of causing the page to crash.
- */
-function GeneratedVisualizations({
-  datasets,
-}: {
-  datasets: VisualizationDataset[];
-}) {
-  if (!datasets.length) return null;
-
-  return (
-    <section
-      style={{
-        display: "grid",
-        gap: 24,
-        marginTop: 24,
-        width: "100%",
-        minWidth: 0,
-      }}
-    >
-      <div>
-        <span className="section-kicker">DATA VISUALIZATION</span>
-        <h2 style={{ margin: "5px 0" }}>Generated charts</h2>
-        <p
-          style={{
-            color: "var(--muted)",
-            fontSize: 12,
-            margin: 0,
-            lineHeight: 1.6,
-          }}
-        >
-          Visual insights generated from your selected datasets.
-        </p>
-      </div>
-
-      {datasets.map((dataset, datasetIndex) => (
-        <div
-          key={`${dataset.dataset}-${datasetIndex}`}
-          style={{
-            display: "grid",
-            gap: 14,
-            minWidth: 0,
-          }}
-        >
-          <div>
-            <h3 style={{ margin: "0 0 5px" }}>
-              {dataset.dataset}
-            </h3>
-
-            <small
-              style={{
-                color: "var(--muted)",
-                lineHeight: 1.7,
-              }}
-            >
-              {dataset.rows.toLocaleString()} rows ·{" "}
-              {dataset.columns} columns ·{" "}
-              {dataset.numeric_columns.length} numeric columns ·{" "}
-              {dataset.missing_values} missing values
-            </small>
-          </div>
-
-          {dataset.charts.length === 0 ? (
-            <div
-              style={{
-                padding: 16,
-                border: "1px solid var(--border)",
-                borderRadius: 10,
-                color: "var(--muted)",
-                fontSize: 12,
-              }}
-            >
-              No charts were generated for this dataset.
-            </div>
-          ) : (
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns:
-                  "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
-                gap: 18,
-                minWidth: 0,
-              }}
-            >
-              {dataset.charts.map((chart, chartIndex) => {
-                const rawImage =
-                  typeof chart.image === "string"
-                    ? chart.image.trim()
-                    : "";
-
-                const imageSrc = rawImage
-                  ? rawImage.startsWith("data:")
-                    ? rawImage
-                    : `data:image/png;base64,${rawImage}`
-                  : "";
-
-                const downloadChart = () => {
-                  if (!imageSrc) return;
-
-                  const link = document.createElement("a");
-                  link.href = imageSrc;
-                  link.download = `${
-                    chart.title.replace(/[^a-z0-9]/gi, "_") ||
-                    "geological_chart"
-                  }.png`;
-
-                  document.body.appendChild(link);
-                  link.click();
-                  link.remove();
-                };
-
-                return (
-                  <article
-                    key={chart.asset_id || `${chart.title}-${chartIndex}`}
-                    style={{
-                      minWidth: 0,
-                      overflow: "hidden",
-                      border: "1px solid var(--border)",
-                      borderRadius: 12,
-                      background: "var(--field-bg)",
-                    }}
-                  >
-                    <div style={{ padding: 15 }}>
-                      <h4 style={{ margin: "0 0 6px" }}>
-                        {chart.title}
-                      </h4>
-
-                      <p
-                        style={{
-                          color: "var(--muted)",
-                          fontSize: 12,
-                          lineHeight: 1.6,
-                          margin: 0,
-                        }}
-                      >
-                        {chart.description}
-                      </p>
-                    </div>
-
-                    {imageSrc ? (
-                      <div
-                        style={{
-                          padding: 12,
-                          background: "#ffffff",
-                          borderTop: "1px solid var(--border)",
-                          borderBottom: "1px solid var(--border)",
-                        }}
-                      >
-                        <img
-                          src={imageSrc}
-                          alt={chart.title}
-                          loading="lazy"
-                          style={{
-                            display: "block",
-                            width: "100%",
-                            height: "auto",
-                            objectFit: "contain",
-                          }}
-                        />
-                      </div>
-                    ) : (
-                      <div
-                        style={{
-                          padding: 18,
-                          borderTop: "1px solid var(--border)",
-                          borderBottom: "1px solid var(--border)",
-                          color: "var(--muted)",
-                          fontSize: 12,
-                          lineHeight: 1.6,
-                        }}
-                      >
-                        The chart was generated, but no inline image
-                        was returned. Its saved asset reference is
-                        {chart.storage_path
-                          ? ` ${chart.storage_path}.`
-                          : " not available in this response."}
-                      </div>
-                    )}
-
-                    <div
-                      style={{
-                        padding: "10px 15px",
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: 8,
-                      }}
-                    >
-                      <small style={{ color: "var(--muted)" }}>
-                        {chart.type}
-                      </small>
-
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        onClick={downloadChart}
-                        disabled={!imageSrc}
-                        title={
-                          imageSrc
-                            ? "Download chart as PNG"
-                            : "No inline chart image is available to download"
-                        }
-                      >
-                        ↓ Download
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      ))}
-    </section>
   );
 }
 
@@ -411,8 +189,181 @@ export default function Home() {
   const [sectionPick, setSectionPick] = useState<SectionPick>({});
   const [sectionsFor, setSectionsFor] = useState<{ id: string; name: string } | null>(null);
   const [explorerFileId, setExplorerFileId] = useState<string | null>(null);
+  const [explorerItems, setExplorerItems] = useState<ExplorerItem[]>([]);
+  const hasExplorerData = explorerItems.some((item) => item.on);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // The side menu opened by "Examine your uploaded Data" in the sidebar.
+  const [examinePos, setExaminePos] = useState<{ top: number; left: number } | null>(null);
+  const examineRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!examinePos) return;
+
+    const onDown = (event: MouseEvent) => {
+      if (!examineRef.current?.contains(event.target as Node)) setExaminePos(null);
+    };
+
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [examinePos]);
+
+  /** Opens the side menu beside the sidebar, level with the Examine item. */
+  function openExamineMenu(button: HTMLElement) {
+    const rect = button.getBoundingClientRect();
+    const sidebar = button.closest("aside");
+    const edge = sidebar ? sidebar.getBoundingClientRect().right : rect.right;
+
+    setExaminePos({
+      top: Math.max(12, Math.min(rect.top, window.innerHeight - 140)),
+      left: edge + 10,
+    });
+  }
+
+  // The upload panel floats next to the Add dataset button; the menu closes when you click away.
+  const [dataPanelAnchor, setDataPanelAnchor] = useState<{ left: number; bottom: number } | null>(null);
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const addDatasetWrapRef = useRef<HTMLDivElement>(null);
+  const addMenuRef = useRef<HTMLDivElement>(null);
+  const filesPanelRef = useRef<HTMLElement>(null);
+  const [filesPanelOpen, setFilesPanelOpen] = useState(false);
+  const [uploadPos, setUploadPos] = useState<{ left: number; top: number; base: number } | null>(null);
+  const [uploadDropdown, setUploadDropdown] = useState(false);
+  const [filesPos, setFilesPos] = useState<{ left: number; bottom: number; maxHeight: number } | null>(null);
+  const uploadCloseTimer = useRef<number | null>(null);
+  const uploadPanelRef = useRef<HTMLElement>(null);
+
+  // Upload from device: its base sits on the menu's base and grows upward (never above the top of the window).
+  useLayoutEffect(() => {
+    const panel = uploadPanelRef.current;
+    if (!uploadDropdown || !panel || !uploadPos) return;
+
+    const fitted = Math.max(12, uploadPos.base - panel.offsetHeight);
+    if (fitted !== uploadPos.top) setUploadPos({ ...uploadPos, top: fitted });
+  }, [uploadDropdown, uploadPos]);
+
+
+  useEffect(() => {
+    if (!filesPanelOpen) return;
+
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      const inside = [filesPanelRef.current, addMenuRef.current, addDatasetWrapRef.current].some((element) =>
+        element?.contains(target),
+      );
+
+      if (!inside) setFilesPanelOpen(false);
+    };
+
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [filesPanelOpen]);
+
+  useEffect(() => {
+    if (!addMenuOpen) return;
+
+    const onDown = (event: MouseEvent) => {
+      if (!addDatasetWrapRef.current?.contains(event.target as Node)) setAddMenuOpen(false);
+    };
+
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [addMenuOpen]);
+
+  /** Opens the upload panel as a dropdown. Its base sits on the menu's base, and it grows upward. */
+  function openUploadDropdown(item: HTMLElement) {
+    cancelUploadClose();
+
+    const menu = addMenuRef.current;
+    const itemRect = item.getBoundingClientRect();
+    const menuRect = menu ? menu.getBoundingClientRect() : itemRect;
+
+    setUploadPos({
+      left: Math.max(12, Math.min(menuRect.right + 8, window.innerWidth - 540)),
+      top: menuRect.bottom,
+      base: menuRect.bottom,
+    });
+    setFilesPanelOpen(false);
+    setUploadDropdown(true);
+    setDataPanelOpen(true);
+  }
+
+  /** Opens My Files. Its bottom sits level with the Upload from device option, and it grows upward only. */
+  function openFilesDropdown(item: HTMLElement) {
+    cancelUploadClose();
+
+    const menu = addMenuRef.current;
+    const itemRect = item.getBoundingClientRect();
+    const menuRect = menu ? menu.getBoundingClientRect() : itemRect;
+    const uploadItem = menu?.querySelectorAll<HTMLElement>(".add-menu-item")[1];
+    const baseLine = uploadItem ? uploadItem.getBoundingClientRect().bottom : menuRect.bottom;
+
+    setFilesPos({
+      left: Math.max(12, Math.min(menuRect.right + 8, window.innerWidth - 880)),
+      bottom: window.innerHeight - baseLine,
+      maxHeight: Math.max(120, baseLine - 24),
+    });
+    setUploadDropdown(false);
+    setDataPanelOpen(false);
+    setFilesPanelOpen(true);
+  }
+
+  /** Closes the dropdown shortly after the pointer leaves, so it can be reached. */
+  function scheduleUploadClose() {
+    cancelUploadClose();
+
+    uploadCloseTimer.current = window.setTimeout(() => {
+      setUploadDropdown(false);
+      setDataPanelOpen(false);
+      setFilesPanelOpen(false);
+    }, 180);
+  }
+
+  function cancelUploadClose() {
+    if (uploadCloseTimer.current !== null) {
+      window.clearTimeout(uploadCloseTimer.current);
+      uploadCloseTimer.current = null;
+    }
+  }
+
+  /** Opens the side panel for one Add dataset option, beside the menu. */
+  function openSidePanel(kind: "upload" | "files") {
+    const menu = addMenuRef.current;
+    const button = addDatasetWrapRef.current;
+
+    if (menu && button) {
+      const menuRect = menu.getBoundingClientRect();
+      const buttonRect = button.getBoundingClientRect();
+
+      setDataPanelAnchor({
+        left: Math.max(12, Math.min(menuRect.right + 12, window.innerWidth - 580)),
+        bottom: window.innerHeight - buttonRect.top + 10,
+      });
+    } else {
+      setDataPanelAnchor(null);
+    }
+
+    setAddMenuOpen(false);
+
+    if (kind === "upload") setDataPanelOpen(true);
+    else setFilesPanelOpen(true);
+  }
+
+  /** Opens the upload panel just above the given element, or at the top right when none is given. */
+  function openDataPanelFrom(anchor: HTMLElement | null) {
+    if (anchor) {
+      const rect = anchor.getBoundingClientRect();
+      setDataPanelAnchor({
+        left: Math.max(12, Math.min(rect.left, window.innerWidth - 532)),
+        bottom: window.innerHeight - rect.top + 10,
+      });
+    } else {
+      setDataPanelAnchor(null);
+    }
+
+    setDataPanelOpen(true);
+  }
   const threadRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -618,6 +569,33 @@ export default function Home() {
     }
   }
 
+  // Each Back to chat from the Data Explorer adds its prepared data to this chat.
+  useEffect(() => {
+    if (activePage !== "AI Geologist") return;
+
+    const handed = takeExplorerAttachment();
+
+    if (!handed) return;
+
+    const added = handed.parts.map((part, index) => ({
+      ...part,
+      id: `${handed.createdAt}-${index}`,
+      source: `${handed.fileName} · ${handed.sheet}`,
+      on: true,
+    }));
+
+    setExplorerItems((previous) => [...previous, ...added]);
+  }, [activePage]);
+
+  /** The switched-on Data Explorer tables, sent to the backend as a JSON list. */
+  function explorerContextJson(): string {
+    const on = explorerItems
+      .filter((item) => item.on)
+      .map((item) => ({ source: item.source, title: item.title, text: item.text }));
+
+    return JSON.stringify(on);
+  }
+
   async function analyzeFiles(event?: FormEvent) {
     event?.preventDefault();
 
@@ -632,11 +610,48 @@ export default function Home() {
 
     const prompt = question.trim();
 
-    if (!files.length) {
+    if (!files.length && !hasExplorerData) {
       setAnalysisError(
         "Attach at least one dataset with + Add Dataset before asking a question."
       );
       return;
+    }
+
+    if (!prompt) {
+      setAnalysisError("Enter a question for the AI Geologist.");
+      return;
+    }
+
+    // Documents and spreadsheets are never sent as raw uploads. Each one must be saved first
+    // (so it has a file_id) and is then read from storage, either as the sections chosen on
+    // the File Sections page, or, with none chosen, as the whole file via the same engine the
+    // Data Explorer uses. Only other kinds of file (images, map layers) are still uploaded raw.
+    const idsByFile = new Map<File, string>();
+
+    for (const file of files) {
+      if (!isSectionFile(file.name)) continue;
+
+      let fileId = savedFileIds.current.get(fileKey(file));
+
+      if (!fileId) {
+        try {
+          await storeFiles([file], selectedProjectId || null, (key, id) => savedFileIds.current.set(key, id));
+          fileId = savedFileIds.current.get(fileKey(file));
+        } catch (error) {
+          setAnalysisError(
+            `Could not save ${file.name} (${error instanceof Error ? error.message : "unknown error"}). ` +
+              "It has to be saved before it can be analysed."
+          );
+          return;
+        }
+      }
+
+      if (!fileId) {
+        setAnalysisError(`${file.name} could not be saved, so it cannot be analysed.`);
+        return;
+      }
+
+      idsByFile.set(file, fileId);
     }
 
     // Chosen sections of attached files are read from the database; those files are not re-uploaded.
@@ -646,11 +661,6 @@ export default function Home() {
         .map((file) => savedFileIds.current.get(fileKey(file)))
         .filter((id): id is string => Boolean(id))
     );
-
-    if (!prompt) {
-      setAnalysisError("Enter a question for the AI Geologist.");
-      return;
-    }
 
     const history = messages.map((message) => ({
       role: message.role,
@@ -675,15 +685,27 @@ export default function Home() {
     const formData = new FormData();
 
     formData.append("question", prompt);
+    formData.append("explorer_context", explorerContextJson());
     formData.append("history", JSON.stringify(history));
 
-    files.forEach((file) => {
-      const fileId = savedFileIds.current.get(fileKey(file));
+    const wholeFileIds: string[] = [];
 
-      if (!fileId || !usedSections[fileId]?.length) {
-        formData.append("files", file);
+    files.forEach((file) => {
+      const fileId = idsByFile.get(file);
+
+      if (fileId) {
+        // A document or spreadsheet: read from storage by id, whole file or chosen sections, never raw bytes.
+        if (!usedSections[fileId]?.length) wholeFileIds.push(fileId);
+        return;
       }
+
+      // Not a document or spreadsheet (an image or map layer): uploaded as before.
+      formData.append("files", file);
     });
+
+    if (wholeFileIds.length) {
+      formData.append("file_ids", JSON.stringify(wholeFileIds));
+    }
 
     if (sectionIds(usedSections).length) {
       formData.append("section_ids", JSON.stringify(sectionIds(usedSections)));
@@ -829,101 +851,23 @@ export default function Home() {
     }
   }
 
-  /**
-   * Generate charts from the current files and saved analysis.
-   *
-   * The analysis UUID is sent as analysis_id by generateCharts().
-   * The analysis must already exist in Supabase.
-   */
-  async function handleGenerateCharts() {
-    if (
-      isGeneratingCharts ||
-      isAnalyzing ||
-      chatLoading ||
-      filesLoading
-    ) {
-      return;
-    }
+  /** The current chat's id. If there is no chat yet, an empty one is created first. */
+  async function ensureChat(): Promise<string> {
+    if (conversationId) return conversationId;
 
-    if (!sessionReady) {
-      setVisualizationError(
-        "Please sign in before generating visualizations."
-      );
-      return;
-    }
+    const saved = await saveAnalysis({
+      title: "New chat",
+      projectId: selectedProjectId || null,
+      fileIds: [],
+      prompt: "New chat",
+      result: "",
+      model: null,
+      results: [],
+    });
 
-    if (!conversationId) {
-      setVisualizationError(
-        "This analysis has not been saved yet. Run an analysis first, then generate charts."
-      );
-      return;
-    }
-
-    if (!files.length) {
-      setVisualizationError(
-        "Please attach at least one dataset before generating charts."
-      );
-      return;
-    }
-
-    setIsGeneratingCharts(true);
-    setVisualizationError("");
-    setVisualizationMessage("");
-    setVisualizationResults([]);
-
-    try {
-      const result = await generateCharts(conversationId, files);
-
-      if (!result || result.success !== true) {
-        throw new Error(
-          "The visualization service did not report a successful result."
-        );
-      }
-
-      const datasets = Array.isArray(result.datasets)
-        ? result.datasets
-        : [];
-
-      setVisualizationResults(datasets);
-
-      const chartCount = Number(result.chart_count ?? 0);
-
-      if (chartCount > 0) {
-        setVisualizationMessage(
-          `Successfully generated ${chartCount} chart${
-            chartCount === 1 ? "" : "s"
-          }.`
-        );
-      } else {
-        setVisualizationMessage(
-          "The visualization request completed, but no charts were generated."
-        );
-      }
-
-      if (Array.isArray(result.errors) && result.errors.length > 0) {
-        setVisualizationError(
-          result.errors
-            .map(
-              (item) =>
-                `${item.filename || "Dataset"}: ${item.error || "Unknown error"}`
-            )
-            .join("\n")
-        );
-      }
-
-      console.log("Visualization results:", result);
-      console.log("Saved chart assets:", result.saved_assets);
-    } catch (error) {
-      console.error("Chart generation failed:", error);
-
-      setVisualizationError(
-        error instanceof Error
-          ? error.message
-          : "An unexpected chart generation error occurred."
-      );
-    } finally {
-      setIsGeneratingCharts(false);
-    }
+    setConversationId(saved.analysisId);
+    setDataVersion((version) => version + 1);
+    return saved.analysisId;
   }
 
   async function assignChat(projectId: string | null) {
@@ -962,6 +906,7 @@ export default function Home() {
     openToken.current += 1;
 
     setConversationId(null);
+    setExplorerItems([]);
     setSectionPick({});
     setSectionsFor(null);
     setMessages([]);
@@ -1107,6 +1052,19 @@ export default function Home() {
     setAnalysisError("");
   }
 
+  /** Saves any chat files not yet stored, then returns the ids of all the chat's saved files. */
+  async function savedIdsForChat(): Promise<string[]> {
+    const pending = files.filter((file) => !savedFileIds.current.has(fileKey(file)));
+
+    if (pending.length) {
+      await storeFiles(pending, selectedProjectId || null, (key, id) => savedFileIds.current.set(key, id));
+    }
+
+    return files
+      .map((file) => savedFileIds.current.get(fileKey(file)))
+      .filter((id): id is string => Boolean(id));
+  }
+
   /** Attached files that are saved, so their sections can be listed. */
   const attachedSavedFiles = files.flatMap((file) => {
     const id = savedFileIds.current.get(fileKey(file));
@@ -1115,9 +1073,6 @@ export default function Home() {
   const loadedSections = attachedSavedFiles.flatMap((file) =>
     (sectionPick[file.id] ?? []).map((section) => ({ ...section, fileId: file.id, file: file.name }))
   );
-
-  /** Attached CSV and Excel files that are saved, for the Data Explorer. */
-  const tableFiles = attachedSavedFiles.filter((file) => isTableFile(file.name));
 
   /** Opens the Data Explorer for a file. A file not yet saved to My Files is saved first. */
   async function openExplorer(file: File) {
@@ -1261,6 +1216,9 @@ export default function Home() {
 
   return (
     <main className="geo-shell">
+      <style>{popoverCss}</style>
+      <SliderTheme />
+      <ScrollbarTheme />
       {/* SIDEBAR */}
 
       <aside
@@ -1316,13 +1274,17 @@ export default function Home() {
                     className={`geo-nav-item ${
                       activePage === item.name ? "active" : ""
                     }`}
-                    onClick={() => {
+                    onClick={(event) => {
+                      if (item.examine) {
+                        openExamineMenu(event.currentTarget);
+                        return;
+                      }
                       setActivePage(item.name);
                       setMobileMenuOpen(false);
                     }}
                   >
                     <span className="nav-glyph">{item.icon}</span>
-                    <span>{item.name}</span>
+                    <span>{"label" in item ? item.label : item.name}</span>
 
                     {item.name === "AI Geologist" && (
                       <i className="nav-live-dot" />
@@ -1414,20 +1376,6 @@ export default function Home() {
         </div>
 
         <div className="sidebar-bottom">
-          <div className="sidebar-help">
-            <div className="help-orbit">✧</div>
-
-            <strong>Need a hand?</strong>
-
-            <p>Explore your data with the AI Geologist.</p>
-
-            <button
-              onClick={() => setActivePage("AI Geologist")}
-            >
-              Open AI assistant <span>↗</span>
-            </button>
-          </div>
-
           <div className="sidebar-user">
             <div className="user-avatar">
               {(userEmail[0] ?? "G").toUpperCase()}
@@ -1460,6 +1408,53 @@ export default function Home() {
         </div>
       </aside>
 
+      {examinePos && (
+        <div
+          ref={examineRef}
+          role="menu"
+          className="add-menu"
+          style={{
+            position: "fixed",
+            top: examinePos.top,
+            left: examinePos.left,
+            zIndex: 1200,
+            width: 260,
+            display: "grid",
+            gap: 4,
+            padding: 6,
+            borderRadius: 12,
+            border: "1px solid var(--border)",
+            boxShadow: "var(--modal-shadow)",
+          }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="add-menu-item"
+            onClick={() => {
+              setExaminePos(null);
+              setActivePage("My Files");
+            }}
+          >
+            <strong>My Files</strong>
+            <small>Open your saved datasets</small>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="add-menu-item"
+            onClick={() => {
+              setExaminePos(null);
+              setActivePage("Geological Maps");
+            }}
+          >
+            <strong>View Globe</strong>
+            <small>Open the geological maps</small>
+          </button>
+        </div>
+      )}
+
       {mobileMenuOpen && (
         <button
           className="mobile-backdrop"
@@ -1486,7 +1481,7 @@ export default function Home() {
             <div className="breadcrumbs">
               <span>Workspace</span>
               <b>/</b>
-              <strong>{activePage}</strong>
+              <strong>{activePage === "AI Geologist" ? "AI Analyst" : activePage}</strong>
             </div>
           </div>
 
@@ -1513,8 +1508,9 @@ export default function Home() {
         <div
           className="geo-content"
           style={{
-            
-            gridTemplateColumns: "minmax(0, 1fr) 300px",
+            position: "relative",
+            display: "grid",
+            gridTemplateColumns: "minmax(0, 1fr)",
             gridTemplateRows: "auto auto auto",
             columnGap: "24px",
             rowGap: "24px",
@@ -1524,13 +1520,13 @@ export default function Home() {
             marginLeft: 0,
             marginRight: 0,
             overflowY:
-              activePage === "Analytics" || activePage === "Geological Maps" || activePage === "File Sections" || activePage === "Data Explorer"
+              isWorkspaceView || activePage === "Analytics" || activePage === "Geological Maps" || activePage === "File Sections" || activePage === "Data Explorer"
                 ? "auto"
                 : "hidden",
             overflowX: "hidden",
             overscrollBehaviorY: "contain",
             paddingBottom:
-              activePage === "Analytics" || activePage === "Geological Maps" || activePage === "File Sections" || activePage === "Data Explorer"
+              isWorkspaceView || activePage === "Analytics" || activePage === "Geological Maps" || activePage === "File Sections" || activePage === "Data Explorer"
                 ? 32
                 : 20,
           }}
@@ -1544,6 +1540,9 @@ export default function Home() {
                 justifyContent: "flex-end",
                 alignItems: "flex-start",
                 padding: "88px 28px 24px",
+                backdropFilter: "none",
+                WebkitBackdropFilter: "none",
+                ...(uploadDropdown ? { background: "transparent", pointerEvents: "none" as const } : {}),
               }}
               onMouseDown={(event) => {
                 if (event.target === event.currentTarget) {
@@ -1552,17 +1551,34 @@ export default function Home() {
               }}
             >
               <section
-                className="surface data-surface data-modal data-popover"
+                className="surface data-surface data-modal data-popover solid-panel"
+                ref={uploadPanelRef}
+                onMouseEnter={cancelUploadClose}
+                onMouseLeave={() => {
+                  if (uploadDropdown) scheduleUploadClose();
+                }}
                 style={{
                   margin: 0,
                   width: "min(520px, 100%)",
                   height: "auto",
                   minHeight: 0,
-                  maxHeight: "calc(100dvh - 112px)",
+                  maxHeight: "none",
+                  overflow: "visible",
                   padding: 22,
                   borderRadius: 16,
                   animation: "none",
                   boxShadow: "var(--modal-shadow)",
+                  ...(uploadDropdown && uploadPos
+                    ? {
+                        position: "fixed" as const,
+                        left: uploadPos.left,
+                        top: uploadPos.top,
+                        bottom: "auto",
+                        right: "auto",
+                        width: "min(520px, calc(100vw - 40px))",
+                        pointerEvents: "auto" as const,
+                      }
+                    : {}),
                 }}
                 role="dialog"
                 aria-modal="true"
@@ -1838,6 +1854,76 @@ export default function Home() {
             </div>
           )}
 
+          {/* MY FILES SIDE PANEL (opened from Add dataset > Load from files) */}
+
+          {filesPanelOpen && (
+            <section
+              ref={filesPanelRef}
+              onMouseEnter={cancelUploadClose}
+              onMouseLeave={scheduleUploadClose}
+              className="solid-panel"
+              role="dialog"
+              aria-label="My Files"
+              style={{
+                position: "fixed",
+                left: filesPos?.left ?? 12,
+                top: "auto",
+                bottom: filesPos?.bottom ?? 12,
+                zIndex: 1100,
+                width: "min(860px, calc(100vw - 40px))",
+                maxHeight: filesPos?.maxHeight ?? "calc(100dvh - 24px)",
+                overflowY: "auto",
+                padding: 18,
+                borderRadius: 16,
+                border: "1px solid var(--border)",
+                boxShadow: "var(--modal-shadow)",
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
+                <button
+                  type="button"
+                  className="section-symbol"
+                  aria-label="Close files"
+                  onClick={() => setFilesPanelOpen(false)}
+                >
+                  ×
+                </button>
+              </div>
+
+              <WorkspaceView
+                page="My Files"
+                ready={sessionReady}
+                error=""
+                dataVersion={dataVersion}
+                conversations={conversations}
+                onAddFiles={() => openDataPanelFrom(null)}
+                onNavigate={(page: string) => {
+                  setFilesPanelOpen(false);
+                  setActivePage(page);
+                }}
+                onOpenChat={(id: string) => {
+                  setFilesPanelOpen(false);
+                  openConversation(id);
+                }}
+                onAttachToChat={(item: StoredFile) => {
+                  setFilesPanelOpen(false);
+                  attachStoredFileToChat(item);
+                }}
+                onOpenSections={(file) => {
+                  setFilesPanelOpen(false);
+                  setSectionsFor({ id: file.id, name: file.name });
+                  setActivePage("File Sections");
+                }}
+                onOpenExplorer={(file) => {
+                  setFilesPanelOpen(false);
+                  setExplorerFileId(file.id);
+                  setActivePage("Data Explorer");
+                }}
+                onChanged={() => setDataVersion((version) => version + 1)}
+              />
+            </section>
+          )}
+
           {/* OVERVIEW / PROJECTS / MY FILES */}
 
           {isWorkspaceView && (
@@ -1854,10 +1940,18 @@ export default function Home() {
                 error=""
                 dataVersion={dataVersion}
                 conversations={conversations}
-                onAddFiles={() => setDataPanelOpen(true)}
+                onAddFiles={() => openDataPanelFrom(null)}
                 onNavigate={setActivePage}
                 onOpenChat={openConversation}
                 onAttachToChat={attachStoredFileToChat}
+                onOpenSections={(file) => {
+                  setSectionsFor({ id: file.id, name: file.name });
+                  setActivePage("File Sections");
+                }}
+                onOpenExplorer={(file) => {
+                  setExplorerFileId(file.id);
+                  setActivePage("Data Explorer");
+                }}
                 onChanged={() =>
                   setDataVersion((version) => version + 1)
                 }
@@ -1870,7 +1964,6 @@ export default function Home() {
               {activePage === "Data Explorer" ? (
                 <div style={{ gridColumn: "1 / -1", gridRow: 1, minWidth: 0 }}>
                   <DataExplorer
-                    files={tableFiles}
                     startFileId={explorerFileId}
                     onBack={() => setActivePage("AI Geologist")}
                   />
@@ -1878,7 +1971,6 @@ export default function Home() {
               ) : activePage === "File Sections" ? (
                 <div style={{ gridColumn: "1 / -1", gridRow: 1, minWidth: 0 }}>
                   <SectionsPage
-                    files={attachedSavedFiles}
                     startFileId={sectionsFor?.id ?? null}
                     pick={sectionPick}
                     onChange={changeSections}
@@ -1889,7 +1981,7 @@ export default function Home() {
                 <AnalyticsDashboard
                   files={files}
                   apiUrl={API_URL}
-                  onAddFiles={() => setDataPanelOpen(true)}
+                  onAddFiles={() => openDataPanelFrom(null)}
                 />
               ) : activePage === "Geological Maps" ? (
                 <div
@@ -1906,9 +1998,6 @@ export default function Home() {
                 </div>
               ) : (
                 <>
-                  {/* RIGHT: METRIC CARDS */}
-
-                  
                   {/* MAIN AI GEOLOGIST LAYOUT */}
 
                   <div
@@ -1954,9 +2043,6 @@ export default function Home() {
                         className="assistant-topline"
                         style={{ flex: "0 0 auto" }}
                       >
-                        <div className="assistant-status">
-                          <i /> AI ASSISTANT
-                        </div>
 
                         <ModeToggle
                           mode={assistantMode}
@@ -1970,20 +2056,21 @@ export default function Home() {
                             position: "relative",
                             flexWrap: "wrap",
                             justifyContent: "flex-end",
+                            marginLeft: "auto",
                           }}
                         >
                           <button
                             type="button"
                             className="secondary-button"
-                            onClick={() => {
-                              if (!conversationId) {
+                            onClick={async () => {
+                              try {
+                                await ensureChat();
+                                setProjectPopoverOpen((open) => !open);
+                              } catch (error) {
                                 setAnalysisError(
-                                  "This chat has not been saved yet, so it cannot be added to a project. Check for a red message about saving, or ask another question."
+                                  error instanceof Error ? error.message : "Could not start a chat."
                                 );
-                                return;
                               }
-
-                              setProjectPopoverOpen((open) => !open);
                             }}
                             disabled={
                               messages.length === 0 ||
@@ -2008,7 +2095,6 @@ export default function Home() {
                               : "Add to project"}
                           </button>
 
-                          
                           <button
                             type="button"
                             className="secondary-button"
@@ -2036,7 +2122,7 @@ export default function Home() {
                         </div>
                       </div>
 
-                      {assistantMode === "calculator" ? (
+                      {assistantMode === "analytics" ? (
                         <div
                           style={{
                             flex: "1 1 0",
@@ -2045,7 +2131,13 @@ export default function Home() {
                             padding: "10px 6px 14px 0",
                           }}
                         >
-                          <CalculatorPanel />
+                          <ChartStudio
+                            chatFileIds={files
+                              .map((file) => savedFileIds.current.get(fileKey(file)))
+                              .filter((id): id is string => Boolean(id))}
+                            loadChatFiles={savedIdsForChat}
+                            onAttachToChat={attachStoredFileToChat}
+                          />
                         </div>
                       ) : (
                         <>
@@ -2096,6 +2188,19 @@ export default function Home() {
                                     marginBottom: 14,
                                   }}
                                 >
+                                  <div className="assistant-halo halo-one" />
+                                  <div className="assistant-halo halo-two" />
+
+                                  <div
+                                    className="assistant-core"
+                                    style={{ transform: "scale(1.1)" }}
+                                  >
+                                    G<span>✧</span>
+                                  </div>
+
+                                  <i className="orbit-dot dot-one" />
+                                  <i className="orbit-dot dot-two" />
+                                  <i className="orbit-dot dot-three" />
                                 </div>
 
                                 <div
@@ -2133,9 +2238,19 @@ export default function Home() {
                                   className="suggestion-area"
                                   style={{ width: "100%" }}
                                 >
-                              
+                                  <span>TRY ASKING</span>
 
-                                  
+                                  {suggestions.map((item) => (
+                                    <button
+                                      key={item}
+                                      onClick={() =>
+                                        chooseSuggestion(item)
+                                      }
+                                    >
+                                      {item}
+                                      <b>↗</b>
+                                    </button>
+                                  ))}
                                 </div>
                               </>
                             )}
@@ -2181,54 +2296,6 @@ export default function Home() {
                                 />
                               </div>
                             )
-                          )}
-
-                          {/* CHART GENERATION STATUS */}
-
-                          {isGeneratingCharts && (
-                            <div className="analysis-progress">
-                              <span />
-
-                              <div>
-                                <strong>
-                                  Generating geological visualizations
-                                </strong>
-                                <small>
-                                  Processing your datasets and preparing charts…
-                                </small>
-                              </div>
-                            </div>
-                          )}
-
-                          {visualizationMessage && (
-                            <div
-                              className="inline-success"
-                              role="status"
-                              style={{ marginTop: 12 }}
-                            >
-                              ✓ {visualizationMessage}
-                            </div>
-                          )}
-
-                          {visualizationError && (
-                            <div
-                              className="inline-error"
-                              role="alert"
-                              style={{
-                                marginTop: 12,
-                                whiteSpace: "pre-wrap",
-                              }}
-                            >
-                              {visualizationError}
-                            </div>
-                          )}
-
-                          {/* GENERATED CHARTS */}
-
-                          {visualizationResults.length > 0 && (
-                            <GeneratedVisualizations
-                              datasets={visualizationResults}
-                            />
                           )}
 
                           {isAnalyzing && (
@@ -2284,7 +2351,10 @@ export default function Home() {
                           <strong>Sections loaded ({loadedSections.length}) — only these are sent, not the whole file:</strong>
                           {loadedSections.map((section) => (
                             <span key={section.id} style={{ padding: "2px 8px", borderRadius: 12, border: "1px solid var(--border)" }}>
-                              {section.title.length > 40 ? `${section.title.slice(0, 40)}…` : section.title}
+                              {(() => {
+                                const label = section.title || "Section";
+                                return label.length > 40 ? `${label.slice(0, 40)}…` : label;
+                              })()}
                             </span>
                           ))}
                           <button
@@ -2299,6 +2369,69 @@ export default function Home() {
                           >
                             Swap sections
                           </button>
+                        </div>
+                      )}
+
+                      {explorerItems.length > 0 && (
+                        <div
+                          style={{
+                            width: "min(100%, 860px)",
+                            margin: "0 auto 8px",
+                            padding: "10px 12px",
+                            border: "1px solid var(--border)",
+                            borderRadius: 10,
+                            display: "grid",
+                            gap: 8,
+                            fontSize: 12,
+                          }}
+                        >
+                          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                            <strong>
+                              Data Explorer data in this chat ({explorerItems.filter((item) => item.on).length} of{" "}
+                              {explorerItems.length} on)
+                            </strong>
+
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              style={{ marginLeft: "auto", padding: "3px 9px", fontSize: 11 }}
+                              onClick={() => setExplorerItems([])}
+                            >
+                              Clear all
+                            </button>
+                          </div>
+
+                          {explorerItems.map((item) => (
+                            <div key={item.id} style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                              <input
+                                type="checkbox"
+                                checked={item.on}
+                                onChange={(event) =>
+                                  setExplorerItems((previous) =>
+                                    previous.map((other) =>
+                                      other.id === item.id ? { ...other, on: event.target.checked } : other
+                                    )
+                                  )
+                                }
+                                style={{ marginTop: 2 }}
+                              />
+                              <span style={{ flex: 1 }}>
+                                {item.source}: {item.title}
+                                <small style={{ display: "block", color: "var(--muted)" }}>
+                                  {item.rows_included.toLocaleString()} of {item.rows_total.toLocaleString()} rows
+                                  {item.truncated ? " · shortened to fit the AI's limit" : ""}
+                                </small>
+                              </span>
+                              <button
+                                type="button"
+                                aria-label="Remove"
+                                onClick={() => setExplorerItems((previous) => previous.filter((other) => other.id !== item.id))}
+                                style={{ background: "none", border: "none", color: "inherit", cursor: "pointer" }}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))}
                         </div>
                       )}
 
@@ -2363,17 +2496,51 @@ export default function Home() {
                                   files.length === 1 ? "" : "s"
                                 } attached`}
 
-                            {!files.length && !filesLoading && (
+                            <div ref={addDatasetWrapRef} style={{ position: "relative" }}>
                               <button
                                 type="button"
                                 className="secondary-button"
-                                onClick={() =>
-                                  setDataPanelOpen(true)
-                                }
+                                onClick={() => setAddMenuOpen((open) => !open)}
+                                aria-haspopup="menu"
+                                aria-expanded={addMenuOpen}
                               >
                                 ＋ Add dataset
                               </button>
-                            )}
+
+                              {addMenuOpen && (
+                                <div
+                                  ref={addMenuRef}
+                                  role="menu"
+                                  className="add-menu"
+                                  style={addMenuStyle}
+                                  onMouseLeave={scheduleUploadClose}
+                                >
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="add-menu-item"
+                                    onMouseEnter={(event) => openFilesDropdown(event.currentTarget)}
+                                    onMouseLeave={scheduleUploadClose}
+                                    onClick={(event) => openFilesDropdown(event.currentTarget)}
+                                  >
+                                    <strong>Load from files</strong>
+                                    <small>Choose from your saved library</small>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="add-menu-item"
+                                    onMouseEnter={(event) => openUploadDropdown(event.currentTarget)}
+                                    onMouseLeave={scheduleUploadClose}
+                                    onClick={(event) => openUploadDropdown(event.currentTarget)}
+                                  >
+                                    <strong>Upload from device</strong>
+                                    <small>Add new files from this computer</small>
+                                  </button>
+                                </div>
+                              )}
+                            </div>
                           </span>
 
                           <button
@@ -2384,7 +2551,7 @@ export default function Home() {
                               isGeneratingCharts ||
                               chatLoading ||
                               filesLoading ||
-                              !files.length ||
+                              (!files.length && !hasExplorerData) ||
                               !question.trim()
                             }
                           >
@@ -2518,3 +2685,71 @@ export default function Home() {
     </main>
   );
 }
+
+const addMenuStyle = {
+  position: "absolute" as const,
+  bottom: "calc(100% + 8px)",
+  left: 0,
+  zIndex: 30,
+  minWidth: 240,
+  display: "grid",
+  gap: 4,
+  padding: 6,
+  borderRadius: 12,
+  border: "1px solid var(--border)",
+  background: "var(--field-bg)",
+  boxShadow: "var(--modal-shadow)",
+};
+
+const addMenuItemStyle = {
+  display: "grid",
+  gap: 2,
+  textAlign: "left" as const,
+  padding: "9px 11px",
+  borderRadius: 8,
+  border: "none",
+  background: "none",
+  color: "inherit",
+  cursor: "pointer",
+  font: "inherit",
+  fontSize: 13,
+};
+
+const popoverCss = `
+  .solid-panel, .add-menu {
+    background: #0f1d24 !important;
+    color: #eef6f8;
+    opacity: 1 !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  @media (prefers-color-scheme: light) {
+    .solid-panel, .add-menu { background: #ffffff !important; color: #0f1d24; }
+  }
+  :root[data-theme="light"] .solid-panel, :root[data-theme="light"] .add-menu { background: #ffffff !important; color: #0f1d24; }
+  :root[data-theme="dark"] .solid-panel, :root[data-theme="dark"] .add-menu { background: #0f1d24 !important; color: #eef6f8; }
+
+  .add-menu-item {
+    display: grid;
+    gap: 2px;
+    text-align: left;
+    padding: 9px 11px;
+    border: none;
+    border-radius: 8px;
+    background: #0f1d24;
+    color: #eef6f8;
+    cursor: pointer;
+    font: inherit;
+    font-size: 13px;
+  }
+  .add-menu-item small { color: #8aa; }
+  .add-menu-item:hover { background: #17323d; }
+  @media (prefers-color-scheme: light) {
+    .add-menu-item { background: #ffffff; color: #0f1d24; }
+    .add-menu-item:hover { background: #e6f7f5; }
+  }
+  :root[data-theme="light"] .add-menu-item { background: #ffffff; color: #0f1d24; }
+  :root[data-theme="light"] .add-menu-item:hover { background: #e6f7f5; }
+  :root[data-theme="dark"] .add-menu-item { background: #0f1d24; color: #eef6f8; }
+  :root[data-theme="dark"] .add-menu-item:hover { background: #17323d; }
+`;

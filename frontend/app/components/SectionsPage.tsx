@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { listFiles } from "../../lib/db";
 import {
+  isSectionFile,
   getSectionText,
   getSections,
   readFileIntoSections,
@@ -10,7 +12,7 @@ import {
   type SectionListing,
   type SectionPick,
 } from "../../lib/sections";
-import { inputStyle, messageOf, muted } from "./viewKit";
+import { inputStyle, messageOf, muted, useLoad } from "./viewKit";
 
 /**
  * Dedicated page for working with the sections of large files.
@@ -18,7 +20,6 @@ import { inputStyle, messageOf, muted } from "./viewKit";
  * Small files are not split: they are shown whole and analysed as a whole.
  */
 
-type AttachedFile = { id: string; name: string };
 
 const KINDS: Record<string, string> = {
   text: "Text",
@@ -29,20 +30,27 @@ const KINDS: Record<string, string> = {
 };
 
 export function SectionsPage({
-  files,
   startFileId,
   pick,
   onChange,
   onBack,
 }: {
-  files: AttachedFile[];
   startFileId: string | null;
   pick: SectionPick;
   /** Replaces the sections used from one file. */
   onChange: (fileId: string, picked: PickedSection[]) => void;
   onBack: () => void;
 }) {
-  const [fileId, setFileId] = useState(startFileId ?? files[0]?.id ?? "");
+  // Every file the user has stored, so sections are available at any time, not only inside a chat.
+  const stored = useLoad(listFiles, true, 0);
+  const files = (stored.data ?? []).filter((item) => isSectionFile(item.name));
+  const [fileId, setFileId] = useState(startFileId ?? "");
+
+  // Start on the requested file, or the first one once the list has loaded.
+  useEffect(() => {
+    if (!fileId && files.length) setFileId(files[0].id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stored.data]);
   const [listing, setListing] = useState<SectionListing | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -55,7 +63,7 @@ export function SectionsPage({
   const picked = pick[fileId] ?? [];
   const used = sectionChars(pick);
   const limit = listing?.char_limit ?? 0;
-  const loaded = files.flatMap((item) => (pick[item.id] ?? []).map((section) => ({ ...section, fileId: item.id, file: item.name })));
+  const loaded = (stored.data ?? []).flatMap((item) => (pick[item.id] ?? []).map((section) => ({ ...section, fileId: item.id, file: item.name })));
 
   // Open a file: show its saved sections, or read it now (large files are split, small ones are shown whole).
   useEffect(() => {
@@ -134,19 +142,21 @@ export function SectionsPage({
         </button>
       </div>
 
-      {files.length > 1 && (
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+      {stored.loading && <small style={muted}>Loading your files…</small>}
+
+      {stored.data && files.length === 0 && (
+        <small style={muted}>Upload a Word, PDF, Excel, CSV or text file to split it into sections.</small>
+      )}
+
+      {files.length > 0 && (
+        <select aria-label="File" value={fileId} onChange={(event) => setFileId(event.target.value)} style={{ ...inputStyle, maxWidth: 480 }}>
           {files.map((item) => (
-            <button
-              key={item.id}
-              className={item.id === fileId ? "primary-button" : "secondary-button"}
-              onClick={() => setFileId(item.id)}
-            >
+            <option key={item.id} value={item.id}>
               {item.name}
-              {pick[item.id]?.length ? ` (${pick[item.id].length})` : ""}
-            </button>
+              {pick[item.id]?.length ? ` (${pick[item.id].length} loaded)` : ""}
+            </option>
           ))}
-        </div>
+        </select>
       )}
 
       {/* What the chat is using now */}

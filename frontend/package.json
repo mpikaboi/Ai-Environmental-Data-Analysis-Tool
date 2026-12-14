@@ -10,9 +10,14 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.0",
+    "dompurify": "^3.5.1",
+    "mammoth": "^1.13.1",
     "next": "16.4.3",
+    "plotly.js-dist-min": "^4.3.1",
     "react": "19.3.0",
-    "react-dom": "19.3.0"
+    "react-dom": "19.3.0",
+    "react-plotly.js": "^4.1.0",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "^4",

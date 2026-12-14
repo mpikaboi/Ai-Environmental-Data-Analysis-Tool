@@ -33,6 +33,8 @@ import { ReportHierarchy } from "./ReportHierarchy";
 import { clearTask, reopenTask } from "../../lib/rollups";
 import { FileViewer } from "./FileViewer";
 import { FileActionsMenu } from "./FileActionsMenu";
+import { isTableFile } from "../../lib/dataExplorer";
+import { isSectionFile } from "../../lib/sections";
 
 type Props = {
   page: string;
@@ -45,6 +47,8 @@ type Props = {
   onOpenChat: (id: string) => void;
   onChanged: () => void;
   onAttachToChat: (file: StoredFile) => void;
+  onOpenSections: (file: StoredFile) => void;
+  onOpenExplorer: (file: StoredFile) => void;
 };
 
 function formatBytes(bytes: number) {
@@ -562,12 +566,16 @@ function FilesView({
   onAddFiles,
   onChanged,
   onAttachToChat,
+  onOpenSections,
+  onOpenExplorer,
 }: {
   ready: boolean;
   version: number;
   onAddFiles: () => void;
   onChanged: () => void;
   onAttachToChat: (file: StoredFile) => void;
+  onOpenSections: (file: StoredFile) => void;
+  onOpenExplorer: (file: StoredFile) => void;
 }) {
   const { data, error, loading } = useLoad(listFiles, ready, version);
   const [actionError, setActionError] = useState("");
@@ -645,6 +653,16 @@ function FilesView({
                 <button className="secondary-button" onClick={() => setViewing(file)}>
                   View
                 </button>
+                {isTableFile(file.name) && (
+                  <button className="secondary-button" onClick={() => onOpenExplorer(file)}>
+                    Explore data
+                  </button>
+                )}
+                {isSectionFile(file.name) && (
+                  <button className="secondary-button" onClick={() => onOpenSections(file)}>
+                    Sections
+                  </button>
+                )}
                 <FileActionsMenu
                   file={file}
                   onAddToChat={() => onAttachToChat(file)}
@@ -684,6 +702,8 @@ export function WorkspaceView({
   onOpenChat,
   onChanged,
   onAttachToChat,
+  onOpenSections,
+  onOpenExplorer,
 }: Props) {
   if (error) {
     return (
@@ -721,6 +741,8 @@ export function WorkspaceView({
         onAddFiles={onAddFiles}
         onChanged={onChanged}
         onAttachToChat={onAttachToChat}
+        onOpenSections={onOpenSections}
+        onOpenExplorer={onOpenExplorer}
       />
     );
   }
