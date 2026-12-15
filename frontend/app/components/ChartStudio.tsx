@@ -19,6 +19,7 @@ import {
 } from "../../lib/charts";
 import { inputStyle, messageOf, muted, useLoad } from "./viewKit";
 import { ColumnChecklist } from "./ColumnChecklist";
+import { VizAssistant } from "./VizAssistant";
 
 // The Plotly engine is loaded only when a chart is shown.
 const Plot = dynamic(
@@ -369,6 +370,26 @@ export function ChartStudio({
     };
   }, []);
 
+  /** Puts a suggested chart into the studio. Nothing is drawn until Build chart is pressed. */
+  function applySuggestion(spec: ChartSpec) {
+    const owner = CATEGORIES.find((item) => item.charts?.includes(spec.chart)) ?? CATEGORIES[0];
+
+    setCategoryId(owner.id);
+    setChart(spec.chart);
+    setAssign({
+      x: spec.x ?? "",
+      y: spec.y ?? "",
+      z: spec.z ?? "",
+      time: spec.time ?? "",
+      colour: spec.colour ?? "",
+      size: spec.size ?? "",
+    });
+
+    if (spec.aggregate) setAggregate(spec.aggregate);
+    setTrendline(false);
+    setResult(null);
+  }
+
   function chooseCategory(next: Category) {
     if (!next.charts) return;
 
@@ -523,6 +544,16 @@ export function ChartStudio({
           </small>
         )}
       </div>
+
+      {datasetId && fields.length > 0 && (
+        <VizAssistant
+          datasetId={datasetId}
+          sheet=""
+          result={result}
+          currentSpec={currentSpec}
+          onApply={applySuggestion}
+        />
+      )}
 
       {fields.length > 0 && (
         <>

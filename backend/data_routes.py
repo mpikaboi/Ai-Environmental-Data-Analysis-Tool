@@ -695,3 +695,76 @@ def viz_render3d(body: ChartRequest, user=Depends(get_current_user)):
         raise HTTPException(status_code=422, detail=f"PyVista could not render this view: {error}")
 
     return {"sheet": name, **result}
+
+
+# ------------------------------------------------------ AI visualization assistant
+
+try:
+    from .viz_assistant import interpret as interpret_chart
+    from .viz_assistant import propose as propose_chart
+    from .viz_assistant import recommendations as chart_recommendations
+except ImportError:
+    from viz_assistant import interpret as interpret_chart
+    from viz_assistant import propose as propose_chart
+    from viz_assistant import recommendations as chart_recommendations
+
+
+class AssistRequest(BaseModel):
+    file_id: str
+    sheet: str = ""
+    question: str = ""
+
+
+class InterpretRequest(BaseModel):
+    file_id: str
+    sheet: str = ""
+    spec: dict = Field(default_factory=dict)
+    question: str = ""
+
+
+@router.get("/viz/recommendations")
+def viz_recommendations(file_id: str, sheet: str = "", user=Depends(get_current_user)):
+    """Data checks that help the user choose a chart. Calculated from the cleaned view."""
+    tables, _ = _tables(file_id, user.id)
+    frame, name, _ = _cleaned_table(tables, sheet, file_id)
+    return {
+        "sheet": name,
+        "rows": len(frame),
+        "recommendations": chart_recommendations(detect_schema(frame), len(frame)),
+    }
+
+
+@router.post("/viz/assist")
+def viz_assist(body: AssistRequest, user=Depends(get_current_user)):
+    """A suggested chart and column assignment for a plain-language request. Python checks every column."""
+    tables, _ = _tables(body.file_id, user.id)
+    frame, name, _ = _cleaned_table(tables, body.sheet, body.file_id)
+
+    try:
+        proposal = propose_chart(detect_schema(frame), body.question)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+    return {"sheet": name, **proposal}
+
+
+@router.post("/viz/interpret")
+def viz_interpret(body: InterpretRequest, user=Depends(get_current_user)):
+    """Builds the chart in Python, then explains it from its statistics."""
+    tables, _ = _tables(body.file_id, user.id)
+    frame, name, _ = _cleaned_table(tables, body.sheet, body.file_id)
+
+    try:
+        built = build_chart(frame, body.spec)
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+    explanation = interpret_chart(
+        body.spec,
+        built["stats"],
+        built["warnings"],
+        built["rows_used"],
+        built["rows_total"],
+        body.question,
+    )
+    return {"sheet": name, **explanation}

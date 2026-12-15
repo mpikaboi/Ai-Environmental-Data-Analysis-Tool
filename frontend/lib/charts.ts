@@ -70,6 +70,23 @@ export type ScientificRender = {
   mode: string;
 };
 
+export type Recommendation = { level: "info" | "warning"; text: string };
+
+export type Proposal = {
+  sheet: string;
+  spec: ChartSpec;
+  reason: string;
+  notes: string[];
+  source: "ai" | "rules";
+};
+
+export type Interpretation = {
+  sheet: string;
+  text: string;
+  source: "ai" | "rules";
+  note?: string;
+};
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
 
@@ -81,7 +98,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   const body = await response.json().catch(() => null);
 
-  if (!response.ok) throw new Error(formatApiError(body?.detail, "The chart could not be built."));
+  if (!response.ok) throw new Error(formatApiError(body?.detail, "The request could not be completed."));
 
   return body as T;
 }
@@ -104,5 +121,28 @@ export function renderScientific(fileId: string, sheet: string, spec: ChartSpec)
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ file_id: fileId, sheet, spec }),
+  });
+}
+
+export function fetchRecommendations(fileId: string, sheet = "") {
+  const query = new URLSearchParams({ file_id: fileId, sheet });
+  return request<{ sheet: string; rows: number; recommendations: Recommendation[] }>(
+    `/data/viz/recommendations?${query.toString()}`,
+  );
+}
+
+export function assistChart(fileId: string, sheet: string, question: string) {
+  return request<Proposal>("/data/viz/assist", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ file_id: fileId, sheet, question }),
+  });
+}
+
+export function interpretChart(fileId: string, sheet: string, spec: ChartSpec, question: string) {
+  return request<Interpretation>("/data/viz/interpret", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ file_id: fileId, sheet, spec, question }),
   });
 }
