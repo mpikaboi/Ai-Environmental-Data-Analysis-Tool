@@ -68,6 +68,8 @@ export type ScientificRender = {
   png: string;
   points: number;
   mode: string;
+  renderer?: string;
+  note?: string;
 };
 
 export type Recommendation = { level: "info" | "warning"; text: string };

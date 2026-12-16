@@ -26,15 +26,16 @@ import { RapidAnswerDisplay, type RadLine } from "./RapidAnswerDisplay";
  *   Click a column letter  select the whole column (drag across letters for several)
  *   Click a column name    sort by that column
  *   Right-click a heading  sort ascending or descending, rename, or delete the column
+ *   Right-click a row no.  delete that row (or every selected row)
+ *   Right-click a cell     delete the selected rows, then the cell actions
  *   Eye icon               hide or show the row numbers
  *   Shift + click          extend the selection from the anchor cell
  *   Click a row number     select the whole row (drag to select several rows)
- *   Right-click            open the menu: actions, quick arithmetic and export
- *   Click outside          closes any open menu or rename box; clicking outside the explorer clears the selection
  *   Ctrl + A               select every cell on the page
  *   Ctrl + C               copy the rectangle with its headings (tab-separated)
  *   Esc                    clear the selection
- * Selection never changes the stored file.
+ * Clicking outside closes menus and rename boxes; clicking outside the explorer clears the selection.
+ * Selection and deletions never change the stored file.
  */
 
 const ACCENT = "#39b9b2";
@@ -59,15 +60,16 @@ const gridCss = `
   }
   :root[data-theme="light"] .sel-grid { --grid-line: rgba(0, 0, 0, 0.14); }
   :root[data-theme="dark"] .sel-grid { --grid-line: rgba(255, 255, 255, 0.12); }
-  .table-grow { transform-origin: center top; animation: table-grow 0.45s ease-out both; }
-  @keyframes table-grow { from { transform: scaleX(0.55); opacity: 0; } to { transform: scaleX(1); opacity: 1; } }
-  @media (prefers-reduced-motion: reduce) { .table-grow { animation: none; } }
 `;
 
 type Cell = { row: number; col: number };
 type Bounds = { top: number; bottom: number; left: number; right: number };
 type Rows = TablePage["rows"];
-type MenuState = { x: number; y: number; kind: "cell" } | { x: number; y: number; kind: "header"; col: number };
+type PageWithIds = TablePage & { row_ids?: number[] };
+type MenuState =
+  | { x: number; y: number; kind: "cell" }
+  | { x: number; y: number; kind: "header"; col: number }
+  | { x: number; y: number; kind: "row" };
 
 /** The selected block, passed to the explorer when a menu action is chosen. */
 export type Selection = { label: string; columns: string[]; values: unknown[][] };
@@ -232,6 +234,7 @@ export function SelectableTable({
   onSortDirection,
   onRenameColumn,
   onDeleteColumn,
+  onDeleteRows,
   onAction,
   onExport,
   onSendToChat,
@@ -243,6 +246,7 @@ export function SelectableTable({
   onSortDirection?: (column: string, descending: boolean) => void;
   onRenameColumn?: (column: string, to: string) => Promise<void>;
   onDeleteColumn?: (column: string) => Promise<void>;
+  onDeleteRows?: (rows: { id: number; values: unknown[] }[]) => Promise<void>;
   onAction?: (id: string, selection: Selection) => void;
   onExport?: (format: ExportFormat) => void;
   onSendToChat?: () => void;
@@ -275,7 +279,7 @@ export function SelectableTable({
   const pickedSet = useMemo(() => new Set(picked), [picked]);
 
   // Table width: the natural width of its columns. Small tables stay small; large tables fill
-  // the full width of the panel (minWidth 100%) and scroll sideways if they are wider still.
+  // the full width of the panel and scroll sideways if they are wider still.
   const numberColumnWidth = showNumbers ? ROW_NUMBER_WIDTH : 0;
   const tableWidth = numberColumnWidth + columnCount * COLUMN_WIDTH;
 
@@ -303,8 +307,7 @@ export function SelectableTable({
   // Clicking away:
   //  - anywhere outside the table area closes an open rename box;
   //  - anywhere outside the explorer clears the selection and closes any menu.
-  // Clicks inside a menu (role="menu") or the rename box (data-keep-open) are left alone,
-  // so their own buttons still work.
+  // Clicks inside a menu (role="menu") or the rename box (data-keep-open) are left alone.
   useEffect(() => {
     const onPointerDown = (event: MouseEvent) => {
       const target = event.target instanceof Element ? event.target : null;
@@ -361,6 +364,12 @@ export function SelectableTable({
 
     return cells;
   }, [sel, hasSelection, picked, columnCount]);
+
+  /** The rows the selection touches, in table order. Deleting acts on these whole rows. */
+  const selectedRows = useMemo<number[]>(
+    () => Array.from(new Set(selectedCells.map((cell) => cell.row))).sort((a, b) => a - b),
+    [selectedCells],
+  );
 
   /** Excel-style address of one cell, e.g. D15. */
   const addressOf = (row: number, col: number) => `${headings[col]?.letter ?? ""}${table.first_row_number + row}`;
@@ -472,7 +481,11 @@ export function SelectableTable({
     [lastCol, lastRow],
   );
 
-  /** Right-click on a heading opens the column menu; on a cell or row number, the cell menu. */
+  /**
+   * Right-click on a heading opens the column menu. On a row number, the row menu.
+   * On a cell, the cell menu. Right-clicking inside the current selection keeps it, so the
+   * delete option always acts on the rows the user has selected.
+   */
   function openMenu(event: ReactMouseEvent<HTMLDivElement>) {
     const th = (event.target as HTMLElement).closest<HTMLElement>("th[data-col]");
 
@@ -496,7 +509,11 @@ export function SelectableTable({
       else selectCell(row, col);
     }
 
-    setMenu({ x: event.clientX, y: event.clientY, kind: "cell" });
+    setMenu(
+      col === null
+        ? { x: event.clientX, y: event.clientY, kind: "row" }
+        : { x: event.clientX, y: event.clientY, kind: "cell" },
+    );
   }
 
   const closeMenu = useCallback(() => setMenu(null), []);
@@ -551,6 +568,46 @@ export function SelectableTable({
       pushLine({ expression, result: messageOf(failure, "Could not calculate."), error: true });
     } finally {
       setRadBusy(false);
+    }
+  }
+
+  /** Deletes every row the selection touches, as one saved step per click. */
+  async function deleteSelectedRows() {
+    const ids = (table as PageWithIds).row_ids ?? [];
+
+    if (!onDeleteRows || selectedRows.length === 0) return;
+
+    const rows: { id: number; values: unknown[] }[] = [];
+
+    for (const r of selectedRows) {
+      const id = ids[r];
+
+      if (id === undefined) {
+        setMessage("These rows cannot be deleted from this view. Reload the table and try again.");
+        return;
+      }
+
+      rows.push({ id, values: table.rows[r] });
+    }
+
+    const confirmed =
+      rows.length === 1 ||
+      window.confirm(
+        `Delete ${rows.length.toLocaleString()} rows from this view?\n\nThe original file is unchanged. ` +
+          "The deletion is saved as a step under Clean & shape, where you can remove it.",
+      );
+
+    if (!confirmed) return;
+
+    try {
+      await onDeleteRows(rows);
+      setMessage(
+        rows.length === 1
+          ? `Deleted row ${table.first_row_number + selectedRows[0]} from the view.`
+          : `Deleted ${rows.length.toLocaleString()} rows from the view.`,
+      );
+    } catch (failure) {
+      setMessage(messageOf(failure, "Could not delete the rows."));
     }
   }
 
@@ -653,6 +710,11 @@ export function SelectableTable({
       return;
     }
 
+    if (id === "delete-rows") {
+      void deleteSelectedRows();
+      return;
+    }
+
     if (id.startsWith("quick:")) {
       runQuick(id.slice("quick:".length));
       return;
@@ -668,7 +730,24 @@ export function SelectableTable({
     onAction(id, selectionPayload());
   }
 
-  const cellMenuEntries: MenuEntry[] = [...ACTION_MENU, ...QUICK_MENU];
+  // The delete entry names the selection: one row by its sheet number, or a count.
+  const deleteEntries: MenuEntry[] =
+    onDeleteRows && selectedRows.length > 0
+      ? [
+          {
+            kind: "item",
+            id: "delete-rows",
+            label:
+              selectedRows.length > 1
+                ? `Delete ${selectedRows.length.toLocaleString()} selected rows`
+                : `Delete row ${table.first_row_number + selectedRows[0]}`,
+          },
+          { kind: "divider" },
+        ]
+      : [];
+
+  const rowMenuEntries: MenuEntry[] = deleteEntries.length ? deleteEntries.slice(0, 1) : [];
+  const cellMenuEntries: MenuEntry[] = [...deleteEntries, ...ACTION_MENU, ...QUICK_MENU];
 
   async function copySelection() {
     if (!hasSelection) return;
@@ -817,8 +896,6 @@ export function SelectableTable({
 
         <div
           ref={tableRef}
-          key={`${pageKey}|${table.total_rows}`}
-          className="table-grow"
           tabIndex={0}
           onKeyDown={handleKey}
           onContextMenu={openMenu}
@@ -938,7 +1015,9 @@ export function SelectableTable({
         <ContextMenu
           x={menu.x}
           y={menu.y}
-          entries={menu.kind === "header" ? HEADER_MENU : cellMenuEntries}
+          entries={
+            menu.kind === "header" ? HEADER_MENU : menu.kind === "row" ? rowMenuEntries : cellMenuEntries
+          }
           onPick={pickMenuItem}
           onClose={closeMenu}
         />

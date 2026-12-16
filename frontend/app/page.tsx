@@ -58,6 +58,8 @@ import {
 import { SectionsPage } from "./components/SectionsPage";
 import { DataExplorer } from "./components/DataExplorer";
 import { ChartStudio } from "./components/ChartStudio";
+import { LoadedDatasetBar } from "./components/LoadedDatasetBar";
+import { setActiveDataset } from "../lib/datasetStore";
 import { isTableFile } from "../lib/dataExplorer";
 import { isSectionFile } from "../lib/sections";
 import { takeExplorerAttachment, type ExplorerItem } from "../lib/explorerHandoff";
@@ -190,8 +192,15 @@ export default function Home() {
   const [sectionsFor, setSectionsFor] = useState<{ id: string; name: string } | null>(null);
   const [explorerFileId, setExplorerFileId] = useState<string | null>(null);
   const [explorerItems, setExplorerItems] = useState<ExplorerItem[]>([]);
+
+    // True when the Data Explorer page was opened by maximizing it from the Analytics panel.
+  const [explorerFromAnalytics, setExplorerFromAnalytics] = useState(false);
   const hasExplorerData = explorerItems.some((item) => item.on);
 
+    // The Data Explorer page remembers that it came from Analytics only while the user stays on it.
+  useEffect(() => {
+    if (activePage !== "Data Explorer") setExplorerFromAnalytics(false);
+  }, [activePage]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // The side menu opened by "Examine your uploaded Data" in the sidebar.
@@ -585,7 +594,7 @@ export default function Home() {
     }));
 
     setExplorerItems((previous) => [...previous, ...added]);
-  }, [activePage]);
+    }, [activePage, assistantMode]);
 
   /** The switched-on Data Explorer tables, sent to the backend as a JSON list. */
   function explorerContextJson(): string {
@@ -1214,9 +1223,11 @@ export default function Home() {
     "OUTPUTS",
   ];
 
+
   return (
     <main className="geo-shell">
       <style>{popoverCss}</style>
+            <LoadedDatasetBar />
       <SliderTheme />
       <ScrollbarTheme />
       {/* SIDEBAR */}
@@ -1963,9 +1974,14 @@ export default function Home() {
             <>
               {activePage === "Data Explorer" ? (
                 <div style={{ gridColumn: "1 / -1", gridRow: 1, minWidth: 0 }}>
-                  <DataExplorer
+                                    <DataExplorer
                     startFileId={explorerFileId}
-                    onBack={() => setActivePage("AI Geologist")}
+                    mode={explorerFromAnalytics ? "analytics" : "chat"}
+                    onLoadIntoAnalytics={(target) => setActiveDataset(target)}
+                    onBack={() => {
+                      if (explorerFromAnalytics) setAssistantMode("analytics");
+                      setActivePage("AI Geologist");
+                    }}
                   />
                 </div>
               ) : activePage === "File Sections" ? (
@@ -2132,6 +2148,15 @@ export default function Home() {
                           }}
                         >
                           <ChartStudio
+                              onMaximize={(fileId) => {
+                              setExplorerFileId(fileId);
+                              setExplorerFromAnalytics(true);
+                              setActivePage("Data Explorer");
+                            }}
+                           onSendToChat={() => {
+                              setAssistantMode("chat");
+                              setActivePage("AI Geologist");
+                            }}
                             chatFileIds={files
                               .map((file) => savedFileIds.current.get(fileKey(file)))
                               .filter((id): id is string => Boolean(id))}

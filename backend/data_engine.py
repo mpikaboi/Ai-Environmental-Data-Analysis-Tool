@@ -107,51 +107,74 @@ def _coerce_numbers(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
+def _header_row(raw: pd.DataFrame) -> int:
+    """
+    The header row: the row with the most text cells among the first rows.
+    A title row (for example a merged 'WGS 84 COORDINATES') has one or two labels;
+    the header row has one for each column.
+    """
+    best, best_count = 0, 0
+
+    for position in range(min(len(raw), 20)):
+        count = sum(1 for value in raw.iloc[position] if _is_text(value) and not _is_blank(value))
+
+        if count > best_count:
+            best, best_count = position, count
+
+    return best
+
+
 def _tidy_frame(raw: pd.DataFrame) -> pd.DataFrame:
     """
     Turns a sheet read without headers into a table, using the sheet's own headers:
-      - Cells holding only spaces are treated as empty; fully blank rows and columns are removed.
-      - The headers are the first row that contains text. Rows above it are not part of the table.
-      - A column whose header cell is blank is ignored, even if it holds data.
+      - Cells holding only spaces are treated as empty; fully blank rows are removed.
+      - Rows above the header row (titles, notes) are not part of the table.
+      - Every column with a header is kept in full, even if it is empty so far.
+      - A column with data but no header is kept, named by its Excel letter (for example "Column E").
+        Columns that are blank under the header row are removed.
       - Two headers with the same text get " (2)", " (3)" so every column has a unique name.
-    No names are invented: every column name comes from the file.
+    Each column keeps its real Excel letter, even when other columns are left out.
     """
     raw = raw.replace(r"^\s*$", np.nan, regex=True)
-    raw = raw.dropna(axis=1, how="all").dropna(axis=0, how="all").reset_index(drop=True)
+    raw = raw.dropna(axis=0, how="all").reset_index(drop=True)
 
     if raw.empty:
         return pd.DataFrame()
 
-    heading_position = next(
-        (position for position in range(len(raw)) if any(_is_text(value) for value in raw.iloc[position])),
-        0,
-    )
-    headings = list(raw.iloc[heading_position])
-    body = raw.iloc[heading_position + 1:].reset_index(drop=True)
+    header_position = _header_row(raw)
+    headings = list(raw.iloc[header_position])
+    body = raw.iloc[header_position + 1:].dropna(axis=0, how="all").reset_index(drop=True)
 
     keep: list[int] = []
     names: list[str] = []
+    letters: dict[str, str] = {}
     seen: set[str] = set()
 
-    for position, heading in enumerate(headings):
+    for position in range(raw.shape[1]):
+        heading = headings[position]
         text = "" if _is_blank(heading) else str(heading).strip()
+        has_data = body.iloc[:, position].notna().any()
 
-        if text == "":
-            continue  # blank header: ignored
+        if text == "" and not has_data:
+            continue
 
-        name, counter = text, 2
+        base = text if text else f"Column {column_letter(position)}"
+        name, counter = base, 2
 
         while name in seen:
-            name = f"{text} ({counter})"
+            name = f"{base} ({counter})"
             counter += 1
 
         seen.add(name)
         keep.append(position)
         names.append(name)
+        letters[name] = column_letter(position)
 
     result = body.iloc[:, keep].copy()
     result.columns = names
-    return _coerce_numbers(result)
+    result = _coerce_numbers(result)
+    result.attrs["letters"] = letters
+    return result
 
 
 def read_tables(content: bytes, filename: str) -> dict:
@@ -534,7 +557,7 @@ def run_query(frame: pd.DataFrame, plan: dict, max_rows: int = MAX_QUERY_ROWS) -
 TRANSFORM_OPS = {
     "drop_column", "drop_empty_columns", "rename_column", "drop_duplicates", "drop_empty_rows",
     "drop_rows_with_only", "fill_missing", "cast_type", "calculate_elevation",
-    "calculate", "convert_units", "running", "flag", "charge_balance", "hardness", "to_utm",
+    "calculate", "convert_units", "running", "flag", "charge_balance", "hardness", "to_utm", "drop_rows",
 }
 FILL_METHODS = {"mean", "median", "mode", "zero", "value"}
 CAST_TYPES = {"number", "text", "date"}
@@ -824,8 +847,8 @@ def column_letter(position: int) -> str:
 
 
 def _headings(frame: pd.DataFrame, source: pd.DataFrame | None = None) -> list:
-    original = list(source.columns) if source is not None else list(frame.columns)
     """Each heading as Python reads it: its Excel column letter, its type and how many cells hold a value."""
+    letters = (source if source is not None else frame).attrs.get("letters", {})
     headings = []
 
     for position, column in enumerate(frame.columns):
@@ -837,7 +860,7 @@ def _headings(frame: pd.DataFrame, source: pd.DataFrame | None = None) -> list:
             kind = "text"
 
         headings.append({
-            "letter": column_letter(original.index(column)),
+            "letter": letters.get(str(column)) or column_letter(position),
             "name": str(column),
             "type": kind,
             "filled": int(frame[column].notna().sum()),
@@ -916,6 +939,7 @@ def page_table(
         "columns": [str(column) for column in result.columns],
         "headings": _headings(result, frame),
         "rows": json.loads(window.to_json(orient="values", date_format="iso", default_handler=str)),
+        "row_ids": [int(label) for label in window.index],
         "first_row_number": start + 1,
         "page": page,
         "pages": pages,
