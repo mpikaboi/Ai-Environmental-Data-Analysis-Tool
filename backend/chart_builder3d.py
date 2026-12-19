@@ -5,10 +5,12 @@ Contours and surfaces are gridded the way geological software does it:
   - kriging (default): ordinary kriging with a variogram model. Honours every sample exactly
     (with nugget 0) and uses the spatial correlation of the data to fill the grid.
   - variogram "auto" (default): the spatial correlation is measured from your data, four models
-    are fitted to it, and the model with the lowest leave-one-out error is used. The error in
-    metres is reported, so the accuracy of the surface is known rather than assumed.
+    are fitted to it, and the model with the lowest leave-one-out error is used.
   - idw: inverse distance weighting. Exact at samples, smoother than linear.
   - linear: a triangulated surface through the samples.
+
+Contour intervals are set by the user in the units of the Z column. The smallest allowed
+interval is MIN_CONTOUR_INTERVAL and the number of levels is capped at MAX_CONTOUR_LEVELS.
 Python does every calculation; the browser only draws the returned figure.
 """
 
@@ -31,14 +33,13 @@ except ImportError:
 THREE_D_CHARTS = {"scatter3d", "surface", "mesh", "contour"}
 GRIDDING = {"kriging", "idw", "linear"}
 VARIOGRAMS = {"auto", "linear", "spherical", "exponential", "gaussian"}
-# Bounded models only: each levels off at a sill, so the fitted trend cannot run past the data.
-FIT_MODELS = ("spherical", "exponential", "gaussian")
+FIT_MODELS = ("linear", "spherical", "exponential", "gaussian")
 MIN_GRID = 40
 MAX_GRID = 160
 MIN_NODES = 10
 MAX_NODES = 400
-TARGET_LEVELS = 12
-NICE_STEPS = (1, 2, 2.5, 5, 10)
+MIN_CONTOUR_INTERVAL = 0.5
+MAX_CONTOUR_LEVELS = 200
 LAG_BINS = 12
 MIN_PAIRS_PER_BIN = 5
 LOO_LIMIT = 150
@@ -93,21 +94,46 @@ def grid_size(count: int) -> int:
     return int(min(MAX_GRID, max(MIN_GRID, round(6 * math.sqrt(count)))))
 
 
-def contour_levels(low: float, high: float) -> dict:
-    """Contour levels on round numbers, about TARGET_LEVELS of them across the data's range."""
+def contour_interval(spec: dict, low: float, high: float) -> float:
+    """
+    The contour interval in the units of Z. If the user gave one, it is checked and used.
+    If not, a sensible interval is chosen automatically. Either way the interval is never
+    below MIN_CONTOUR_INTERVAL and never gives more than MAX_CONTOUR_LEVELS levels.
+    """
     span = high - low
+    raw = spec.get("contour_interval")
 
-    if span <= 0:
-        return dict(start=low - 1, end=high + 1, size=1)
+    if raw is None or raw == "":
+        if span <= 0:
+            return max(MIN_CONTOUR_INTERVAL, 1.0)
+        magnitude = 10 ** math.floor(math.log10(span / 12))
+        candidate = next(m * magnitude for m in (1, 2, 2.5, 5, 10) if m * magnitude >= span / 12)
+        interval = max(MIN_CONTOUR_INTERVAL, candidate)
+    else:
+        try:
+            interval = float(raw)
+        except (TypeError, ValueError) as error:
+            raise ValueError("The contour interval must be a number.") from error
 
-    raw = span / TARGET_LEVELS
-    magnitude = 10 ** math.floor(math.log10(raw))
-    step = next(multiple * magnitude for multiple in NICE_STEPS if multiple * magnitude >= raw)
+        if not math.isfinite(interval) or interval < MIN_CONTOUR_INTERVAL:
+            raise ValueError(f"The contour interval must be at least {MIN_CONTOUR_INTERVAL} in the units of Z.")
 
+    if span > 0 and span / interval > MAX_CONTOUR_LEVELS:
+        needed = math.ceil(span / MAX_CONTOUR_LEVELS * 100) / 100
+        raise ValueError(
+            f"That interval would draw {math.ceil(span / interval):,} contour levels, more than the "
+            f"{MAX_CONTOUR_LEVELS} allowed. Use an interval of at least {needed} to keep the chart readable."
+        )
+
+    return interval
+
+
+def contour_levels(low: float, high: float, interval: float) -> dict:
+    """Contour levels on multiples of the interval, covering the data's range."""
     return dict(
-        start=math.floor(low / step) * step,
-        end=math.ceil(high / step) * step,
-        size=step,
+        start=math.floor(low / interval) * interval,
+        end=math.ceil(high / interval) * interval,
+        size=interval,
     )
 
 
@@ -153,8 +179,7 @@ def _gamma(h, model: str, nugget: float, slope: float, sill: float, span: float)
 def _empirical_variogram(xy: np.ndarray, values: np.ndarray):
     """
     The variogram measured from the data: for pairs of samples in each distance band, half the
-    average squared difference of their values. Uses distances up to half the largest separation,
-    the usual limit, because pairs further apart than that are based on too few samples.
+    average squared difference of their values. Uses distances up to half the largest separation.
     """
     i, j = np.triu_indices(len(xy), k=1)
     lags = np.hypot(xy[i, 0] - xy[j, 0], xy[i, 1] - xy[j, 1])
@@ -391,11 +416,8 @@ def interpolate_grid(points: pd.DataFrame, options: dict | None = None):
         dist = _pair_distance(targets, xy)
         details = {}
 
-    # The full map: the rectangle covering the boreholes, with no cut-outs. Values come from the
-    # bounded variogram, so they level off at the data's own range. Blanking is applied only on request.
-    blank_mask = (hull.find_simplex(targets) < 0) if options.get("blank_outside") is True else np.zeros(len(targets), dtype=bool)
-    estimates = np.where(blank_mask, np.nan, estimates)
-    beyond_range = (dist.min(axis=1) > details["range"]) if method == "kriging" else np.zeros(len(targets), dtype=bool)
+    if options.get("blank_outside"):
+        estimates = np.where(hull.find_simplex(targets) < 0, np.nan, estimates)
 
     surface = estimates.reshape(grid_x.shape)
     inside = np.isfinite(surface)
@@ -413,8 +435,8 @@ def interpolate_grid(points: pd.DataFrame, options: dict | None = None):
         "data_max": _round(values.max()),
         "surface_min": _round(np.nanmin(surface)) if inside.any() else None,
         "surface_max": _round(np.nanmax(surface)) if inside.any() else None,
-        "blanked_percent": round(100 * float(blank_mask.mean()), 1),
-        "beyond_range_percent": round(100 * float(beyond_range.mean()), 1),
+        "nodes_beyond_range_percent": round(100 * float((nearest > details.get("range", np.inf)).mean()), 1)
+        if "range" in details else None,
     }
 
     if checks["surface_min"] is not None:
@@ -429,55 +451,6 @@ def interpolate_grid(points: pd.DataFrame, options: dict | None = None):
     return xs, ys, surface, checks
 
 
-MAX_LEVELS = 200
-
-
-def contour_settings(spec: dict) -> dict:
-    """The contour choices the user made. Blank values mean automatic."""
-    major = int(_number(spec, "major_every", 5))
-
-    if not 0 <= major <= 50:
-        raise ValueError("Major line every must be between 0 and 50 (0 turns major lines off).")
-
-    return {
-        "interval": _number(spec, "contour_interval", None),
-        "min": _number(spec, "contour_min", None),
-        "max": _number(spec, "contour_max", None),
-        "fill": spec.get("contour_fill", True) is not False,
-        "labels": spec.get("contour_labels", True) is not False,
-        "major_every": major,
-    }
-
-
-def contour_range(data: pd.DataFrame, settings: dict) -> dict:
-    """The first level, last level and step. Automatic levels stay on round numbers."""
-    low, high = float(data["z"].min()), float(data["z"].max())
-    vmin = settings["min"] if settings["min"] is not None else low
-    vmax = settings["max"] if settings["max"] is not None else high
-
-    if vmin >= vmax:
-        raise ValueError("The contour minimum must be below the maximum.")
-
-    interval = settings["interval"]
-
-    if interval is None:
-        return contour_levels(vmin, vmax)
-
-    if interval <= 0:
-        raise ValueError("The contour interval must be greater than zero.")
-
-    start = math.floor(vmin / interval) * interval
-    end = math.ceil(vmax / interval) * interval
-    count = round((end - start) / interval)
-
-    if count > MAX_LEVELS:
-        raise ValueError(
-            f"This interval would make {count} contour lines. Choose a larger interval (at most {MAX_LEVELS})."
-        )
-
-    return dict(start=round(start, 10), end=round(end, 10), size=interval)
-
-
 def _sample_hover(name: str) -> str:
     return f"x=%{{x:.6g}}<br>y=%{{y:.6g}}<br>{name}=%{{customdata:.6g}}<extra>sample</extra>"
 
@@ -488,7 +461,7 @@ def gridding_options(spec: dict) -> dict:
     return {key: spec[key] for key in keys if spec.get(key) not in (None, "")}
 
 
-def _figure(chart, data, colour_values, colour_title, scale, zname, show_points, options, settings, warnings):
+def _figure(chart, data, colour_values, colour_title, scale, zname, show_points, options, spec, warnings):
     fig = go.Figure()
     checks = None
 
@@ -525,69 +498,24 @@ def _figure(chart, data, colour_values, colour_title, scale, zname, show_points,
         fig.add_mesh3d(
             x=data["x"], y=data["y"], z=data["z"],
             i=triangles[:, 0], j=triangles[:, 1], k=triangles[:, 2],
-            intensity=data["z"], colorscale=scale, colorbar=dict(title=zname), opacity=0.92,
+            intensity=data["z"], colorscale=scale, colorbar=dict(title=dict(text=zname, side="right"), x=1.02, xanchor="left", thickness=16, len=0.8), opacity=0.92,
         )
 
     elif chart == "contour":
         xs, ys, surface, checks = interpolate_grid(data, options)
-        levels = contour_range(data, settings)
-        dark_lines = settings["fill"]
-
-        if settings["fill"]:
-            fig.add_contour(
-                x=xs, y=ys, z=surface, name="Fill",
-                colorscale=scale,
-                colorbar=dict(title=zname),
-                contours=dict(coloring="heatmap", showlines=False, showlabels=False, **levels),
-                line=dict(width=0),
-                connectgaps=False,
-            )
-
-        minor_line = dict(width=1)
-
-        if dark_lines:
-            minor_line["color"] = "rgba(15, 29, 36, 0.55)"
-
-        major_every = settings["major_every"]
+        low, high = float(data["z"].min()), float(data["z"].max())
+        interval = contour_interval(spec, low, high)
+        levels = contour_levels(low, high, interval)
 
         fig.add_contour(
-            x=xs, y=ys, z=surface, name="Contours",
+            x=xs, y=ys, z=surface,
             colorscale=scale,
-            showscale=not settings["fill"],
-            colorbar=dict(title=zname),
-            contours=dict(
-                coloring="lines",
-                showlabels=settings["labels"] and major_every == 0,
-                labelfont=dict(size=10),
-                **levels,
-            ),
-            line=minor_line,
-            connectgaps=False,
+            colorbar=dict(title=dict(text=zname, side="right"), x=1.02, xanchor="left", thickness=16, len=0.8),
+            line=dict(width=1),
+            contours=dict(coloring="heatmap", showlabels=True, labelfont=dict(size=10), **levels),
         )
 
-        if major_every:
-            major_step = levels["size"] * major_every
-            major_start = math.ceil(levels["start"] / major_step) * major_step
-            major_line = dict(width=2.4)
-
-            if dark_lines:
-                major_line["color"] = "#0f1d24"
-
-            fig.add_contour(
-                x=xs, y=ys, z=surface, name="Major contours",
-                colorscale=scale,
-                showscale=False,
-                contours=dict(
-                    coloring="lines",
-                    showlabels=settings["labels"],
-                    labelfont=dict(size=11),
-                    start=major_start,
-                    end=levels["end"],
-                    size=major_step,
-                ),
-                line=major_line,
-                connectgaps=False,
-            )
+        checks = {**checks, "contour_interval": interval, "contour_levels": int(math.ceil((levels["end"] - levels["start"]) / interval))}
 
         if show_points:
             fig.add_scatter(
@@ -602,10 +530,10 @@ def _figure(chart, data, colour_values, colour_title, scale, zname, show_points,
             "Contours and surfaces are drawn only where there is data."
         )
 
-    if checks is not None and checks.get("blanked_percent"):
+    if checks is not None and checks.get("nodes_beyond_range_percent"):
         warnings.append(
-            f"{checks['blanked_percent']}% of the grid is left blank: outside the borehole outline, or beyond "
-            "the variogram range from every borehole."
+            f"{checks['nodes_beyond_range_percent']}% of the grid is farther from any sample than the variogram range. "
+            "There the kriged values drift toward the average of the data."
         )
 
     if checks is not None and checks.get("best_model"):
@@ -641,8 +569,7 @@ def build_three_d(frame: pd.DataFrame, spec: dict) -> dict:
     if camera_name not in CAMERAS:
         raise ValueError("Choose a camera: isometric, top, front or side.")
 
-    settings = contour_settings(spec)
-    fig, checks = _figure(chart, data, colour_values, colour_title, scale, str(z), show_points, options, settings, warnings)
+    fig, checks = _figure(chart, data, colour_values, colour_title, scale, str(z), show_points, options, spec, warnings)
 
     layout = {
         "template": "plotly_dark" if spec.get("theme") == "dark" else "plotly_white",

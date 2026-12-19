@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type ComponentType, type ReactNode } from 
 import { listFiles, type StoredFile } from "../../lib/db";
 import { isTableFile } from "../../lib/dataExplorer";
 import { setActiveDataset, useActiveDataset } from "../../lib/datasetStore";
+import { tidyLayout } from "../../lib/chartLayout";
 import {
   buildChart,
   fetchSchema,
@@ -268,6 +269,7 @@ export function ChartStudio({
   const [legend, setLegend] = useState(true);
   const [colourscale, setColourscale] = useState("Viridis");
   const [contourInterval, setContourInterval] = useState("");
+  const [showSamples, setShowSamples] = useState(true);
   const [contourMin, setContourMin] = useState("");
   const [contourMax, setContourMax] = useState("");
   const [majorEvery, setMajorEvery] = useState("5");
@@ -504,8 +506,8 @@ export function ChartStudio({
       bins: needs.bins && bins ? Number(bins) : undefined,
       frames: needs.frames && framesCount ? Number(framesCount) : undefined,
       trendline: needs.trendline ? trendline : undefined,
-      colourscale: needs.colourscale ? colourscale : undefined,
       camera: needs.camera ? camera : undefined,
+      colourscale: needs.colourscale ? colourscale : undefined,
       contour_interval: chart === "contour" && contourInterval ? Number(contourInterval) : undefined,
       contour_min: chart === "contour" && contourMin ? Number(contourMin) : undefined,
       contour_max: chart === "contour" && contourMax ? Number(contourMax) : undefined,
@@ -875,6 +877,20 @@ export function ChartStudio({
                   </label>
                 </>
 )}
+                            {chart === "contour" && (
+                <label style={{ display: "grid", gap: 6 }}>
+                  <span style={sectionLabel}>Contour interval (min 0.5, Z units)</span>
+                  <input
+                    type="number"
+                    min={0.5}
+                    step={0.5}
+                    value={contourInterval}
+                    placeholder="Automatic"
+                    onChange={(event) => setContourInterval(event.target.value)}
+                    style={{ ...inputStyle, width: 200 }}
+                  />
+                </label>
+              )}
               {needs.camera && (
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={sectionLabel}>Camera view</span>
@@ -964,11 +980,29 @@ export function ChartStudio({
             onSendToChat={onSendToChat}
           />
 
+                    <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8 }}>
+            <small style={muted}>{showSamples ? "Samples shown" : "Samples hidden"}</small>
+            <button
+              type="button"
+              onClick={() => setShowSamples((previous) => !previous)}
+              aria-pressed={showSamples}
+              title={showSamples ? "Hide sample points" : "Show sample points"}
+              aria-label={showSamples ? "Hide sample points" : "Show sample points"}
+              className="secondary-button"
+              style={{ width: 34, height: 30, display: "grid", placeItems: "center", padding: 0, fontSize: 16 }}
+            >
+              {showSamples ? "👁" : "🚫"}
+            </button>
+          </div>
+
           <div style={{ width: "100%", minWidth: 0 }}>
             <Plot
-              data={result.figure.data}
+              data={result.figure.data.map((trace) => {
+                const item = trace as { name?: string };
+                return item.name === "Samples" ? { ...item, visible: showSamples } : trace;
+              })}
               frames={result.figure.frames ?? []}
-              layout={{ ...result.figure.layout, autosize: true, showlegend: legend }}
+              layout={tidyLayout(result.figure.layout, legend)}
               config={{ responsive: true, displaylogo: false }}
               useResizeHandler
               style={{ width: "100%" }}
@@ -976,33 +1010,45 @@ export function ChartStudio({
           </div>
 
           {result.stats.length > 0 && (
-            <div style={{ overflow: "auto", maxHeight: 320, border: "1px solid var(--border)", borderRadius: 10 }}>
-              <table style={{ borderCollapse: "collapse", fontSize: 12, minWidth: "100%" }}>
-                <thead>
-                  <tr>
-                    {statColumns.map((column) => (
-                      <th
-                        key={column}
-                        style={{ padding: "6px 10px", textAlign: "left", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap", position: "sticky", top: 0, background: "var(--surface)" }}
-                      >
-                        {column}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {result.stats.map((row, index) => (
-                    <tr key={index}>
-                      {statColumns.map((column) => (
-                        <td key={column} style={{ padding: "6px 10px", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>
-                          {row[column] ?? ""}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                      <div style={{ width: "100%", minWidth: 0, position: "relative" }}>
+            <button
+              type="button"
+              onClick={() => setShowSamples((previous) => !previous)}
+              aria-pressed={showSamples}
+              title={showSamples ? "Hide sample points" : "Show sample points"}
+              aria-label={showSamples ? "Hide sample points" : "Show sample points"}
+              style={{
+                position: "absolute",
+                top: 8,
+                right: 8,
+                zIndex: 2,
+                width: 30,
+                height: 30,
+                display: "grid",
+                placeItems: "center",
+                borderRadius: 8,
+                border: "1px solid var(--border)",
+                background: "var(--surface)",
+                color: "inherit",
+                cursor: "pointer",
+                fontSize: 16,
+              }}
+            >
+              {showSamples ? "👁" : "🚫"}
+            </button>
+
+            <Plot
+              data={result.figure.data.map((trace) => {
+                const item = trace as { name?: string };
+                return item.name === "Samples" ? { ...item, visible: showSamples } : trace;
+              })}
+              frames={result.figure.frames ?? []}
+              layout={{ ...result.figure.layout, autosize: true, showlegend: legend }}
+              config={{ responsive: true, displaylogo: false }}
+              useResizeHandler
+              style={{ width: "100%" }}
+            />
+          </div>
           )}
         </div>
       )}

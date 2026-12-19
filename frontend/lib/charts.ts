@@ -44,8 +44,8 @@ export type ChartSpec = {
   frames?: number;
   theme?: "light" | "dark";
   trendline?: boolean;
-  colourscale?: string;
   camera?: Camera;
+  colourscale?: string;
   contour_interval?: number;
   contour_min?: number;
   contour_max?: number;
