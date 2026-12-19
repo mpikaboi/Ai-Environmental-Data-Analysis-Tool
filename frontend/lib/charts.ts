@@ -46,6 +46,13 @@ export type ChartSpec = {
   trendline?: boolean;
   colourscale?: string;
   camera?: Camera;
+  contour_interval?: number;
+  contour_min?: number;
+  contour_max?: number;
+  contour_fill?: boolean;
+  contour_labels?: boolean;
+  major_every?: number;
+  point_label?: string;
   render_mode?: "points" | "surface";
   columns?: string[];
   row_start?: number;

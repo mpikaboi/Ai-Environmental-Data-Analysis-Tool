@@ -7,6 +7,9 @@ import { muted } from "./viewKit";
 
 /** The chat gets at most this many statistic rows; the CSV always has them all. */
 const MAX_CHAT_ROWS = 40;
+/** Plotted values sent per bar or line series, and the heatmap size sent to the chat. */
+const MAX_SERIES_POINTS = 60;
+const MAX_HEATMAP_SIDE = 12;
 
 type Props = {
   result: ChartResult;
@@ -38,7 +41,54 @@ function downloadFile(name: string, content: string, type: string) {
   URL.revokeObjectURL(url);
 }
 
-/** The chart's settings and statistics as plain text, for the chat to read. */
+function fmt(value: unknown): string {
+  if (typeof value === "number") return Number.isFinite(value) ? value.toPrecision(6) : "";
+  return value === null || value === undefined ? "" : String(value);
+}
+
+/**
+ * The values the chart draws, read from the figure Python built: bar heights, line points and
+ * heatmap cells. Without these the chat would only see the settings and the statistics.
+ */
+function plottedValues(result: ChartResult): string[] {
+  const lines: string[] = [];
+  const traces = (result.figure?.data ?? []) as Array<Record<string, unknown>>;
+
+  for (const trace of traces) {
+    const kind = String(trace.type ?? "");
+    const name = String(trace.name ?? "series");
+    const x = (trace.x as unknown[] | undefined) ?? [];
+    const y = (trace.y as unknown[] | undefined) ?? [];
+
+    if (kind === "bar" && x.length && y.length) {
+      lines.push(`Bars (${name}):`);
+      x.slice(0, MAX_SERIES_POINTS).forEach((label, index) => lines.push(`  ${fmt(label)}: ${fmt(y[index])}`));
+      if (x.length > MAX_SERIES_POINTS) lines.push(`  … ${x.length - MAX_SERIES_POINTS} more bars not listed.`);
+    }
+
+    if (kind === "scatter" && String(trace.mode ?? "").includes("lines") && x.length && y.length) {
+      lines.push(`Line (${name}):`);
+      x.slice(0, MAX_SERIES_POINTS).forEach((xValue, index) => lines.push(`  ${fmt(xValue)}: ${fmt(y[index])}`));
+      if (x.length > MAX_SERIES_POINTS) lines.push(`  … ${x.length - MAX_SERIES_POINTS} more points not listed.`);
+    }
+
+    if (kind === "heatmap" && Array.isArray(trace.z)) {
+      const grid = trace.z as unknown[][];
+      const columns = (trace.x as unknown[] | undefined) ?? [];
+      const rows = (trace.y as unknown[] | undefined) ?? [];
+
+      lines.push(`Heatmap (${rows.length} rows × ${columns.length} columns), values by row:`);
+      lines.push(`  columns: ${columns.slice(0, MAX_HEATMAP_SIDE).map(fmt).join(", ")}`);
+      grid.slice(0, MAX_HEATMAP_SIDE).forEach((row, index) => {
+        lines.push(`  ${fmt(rows[index])}: ${row.slice(0, MAX_HEATMAP_SIDE).map(fmt).join(", ")}`);
+      });
+    }
+  }
+
+  return lines;
+}
+
+/** The chart's settings, statistics and plotted values as plain text, for the chat to read. */
 function summaryText({ result, label, fileName, sheet, spec }: Props, columns: string[]): string {
   const lines: string[] = [];
 
@@ -64,7 +114,7 @@ function summaryText({ result, label, fileName, sheet, spec }: Props, columns: s
   lines.push(`Rows used: ${(result.rows_used ?? 0).toLocaleString()} of ${(result.rows_total ?? 0).toLocaleString()}`);
 
   if (result.stats.length) {
-    lines.push("Statistics:");
+    lines.push("Statistics (calculated by Python, including the gridding check where there is one):");
     lines.push(columns.join(" | "));
 
     result.stats.slice(0, MAX_CHAT_ROWS).forEach((row) => {
@@ -76,7 +126,18 @@ function summaryText({ result, label, fileName, sheet, spec }: Props, columns: s
     }
   }
 
+  const values = plottedValues(result);
+
+  if (values.length) {
+    lines.push("Values shown in the chart:");
+    lines.push(...values);
+  }
+
   if (result.warnings.length) lines.push(`Warnings: ${result.warnings.join(" ")}`);
+
+  lines.push(
+    "The chart image is not attached. Explain it using only the numbers above, and say when a conclusion depends on a limitation shown here (blank cells, sampling, grouping, interpolation coverage, few points).",
+  );
 
   return lines.join("\n");
 }

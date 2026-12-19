@@ -120,11 +120,13 @@ function describeStep(step: TransformStep): string {
 
 export function DataExplorer({
   startFileId,
+  startSheet,
   onBack,
   mode = "chat",
   onLoadIntoAnalytics,
 }: {
   startFileId: string | null;
+  startSheet?: string;
   onBack: () => void;
   mode?: ExplorerMode;
   /** Analytics mode only: receives the file and sheet the user chose to load into analytics. */
@@ -210,7 +212,7 @@ export function DataExplorer({
       .then((result) => {
         if (!current) return;
         setSheetsList(result.sheets);
-        const first = result.sheets[0];
+        const first = result.sheets.find((sheet) => sheet.name === startSheet) ?? result.sheets[0];
         const view = (first?.view ?? {}) as Partial<TableQuery>;
         setSearchText(view.search ?? "");
         setQuery({
@@ -543,9 +545,16 @@ export function DataExplorer({
           <p style={{ ...muted, marginTop: 4 }}>Browse, clean, shape and derive from the real rows of your file.</p>
         </div>
 
-        <button className="primary-button" onClick={loadData} disabled={sending}>
-          {mode === "analytics" ? "Load into analytics" : sending ? "Preparing…" : "Load data into chat"}
-        </button>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {mode === "analytics" && (
+            <button className="secondary-button" onClick={onBack} title="Minimize and return to Analytics">
+              Minimize
+            </button>
+          )}
+          <button className="primary-button" onClick={loadData} disabled={sending}>
+            {mode === "analytics" ? "Load into analytics" : sending ? "Preparing…" : "Load data into chat"}
+          </button>
+        </div>
       </div>
 
       {stored.loading && <small style={muted}>Loading your files…</small>}

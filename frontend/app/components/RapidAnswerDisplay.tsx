@@ -20,26 +20,28 @@ const radCss = `
 `;
 
 /**
- * R.A.D. (Rapid Answer Display): a small, centred terminal panel. The screen is only as wide
- * as its text, so the frame ends just after the blinking cursor. It stays dark in both themes;
- * the answers use the theme's accent colour.
+ * A small, centred terminal panel used for both the Rapid Answer Display (quick arithmetic on
+ * the table) and the Formula Answer Display (the formula bar). The screen is only as wide as its
+ * text, so the frame ends just after the blinking cursor. It stays dark in both themes.
  */
 export function RapidAnswerDisplay({
   lines,
   busy,
   onClear,
+  title = "Spreadsheet Answer Display",
 }: {
   lines: RadLine[];
   busy: boolean;
   onClear: () => void;
+  title?: string;
 }) {
   return (
-    <section aria-label="R.A.D. Rapid Answer Display" className="rad" style={wrap}>
+    <section aria-label={title} className="rad" style={wrap}>
       <style>{radCss}</style>
 
       <div style={panel}>
         <header style={header}>
-          <span style={subtitle}>       Rapid Answer Display</span>
+          <span style={subtitle}>{title}</span>
           {lines.length > 0 && (
             <button type="button" onClick={onClear} style={clearButton}>
               clear
@@ -104,18 +106,6 @@ const header: CSSProperties = {
   color: "var(--fg, inherit)",
 };
 
-
-const badge: CSSProperties = {
-  padding: "1px 6px",
-  borderRadius: 4,
-  border: "1px solid var(--rad-frame)",
-  color: "var(--rad-answer)",
-  fontFamily: "ui-monospace, Consolas, monospace",
-  fontSize: 10,
-  fontWeight: 700,
-  letterSpacing: "0.08em",
-};
-
 const subtitle: CSSProperties = {
   fontSize: 11,
   opacity: 0.75,
@@ -133,6 +123,7 @@ const clearButton: CSSProperties = {
   textDecoration: "underline",
   padding: 0,
 };
+
 const screen: CSSProperties = {
   width: "fit-content",
   minWidth: 240,

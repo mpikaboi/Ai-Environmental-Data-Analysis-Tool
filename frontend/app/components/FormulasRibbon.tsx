@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, type CSSProperties, type ReactNode } from "react";
+import { useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { calculateFormula } from "../../lib/formula";
 import { inputStyle, messageOf, muted } from "./viewKit";
+import { RapidAnswerDisplay, type RadLine } from "./RapidAnswerDisplay";
 
 export type ToolId = "none" | "clean" | "elevation" | "coordinates";
 
@@ -104,11 +105,17 @@ export function FormulasRibbon({
   const [newName, setNewName] = useState("");
   const [recent, setRecent] = useState<FunctionInfo[]>([]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [done, setDone] = useState("");
+  const [formulaLines, setFormulaLines] = useState<RadLine[]>([]);
+  const lineIdRef = useRef(0);
 
   const menuItems: FunctionInfo[] =
     openMenu === "recent" ? recent : LIBRARY.find((category) => category.id === openMenu)?.functions ?? [];
+
+  function pushLine(line: Omit<RadLine, "id">) {
+    lineIdRef.current += 1;
+    const id = lineIdRef.current;
+    setFormulaLines((previous) => [...previous.slice(-19), { ...line, id }]);
+  }
 
   function startFormula() {
     setExpression((current) => (current.trim() === "" ? "=" : current));
@@ -124,31 +131,45 @@ export function FormulasRibbon({
     setExpression((current) => (current.trim() === "" ? "=" : current) + text);
   }
 
+  /** Apply: calculates the formula with Python and writes the answer to the Formula Answer Display. */
   async function apply() {
     const formula = expression.trim().replace(/^=/, "").trim();
+    const name = newName.trim();
 
     if (!formula) {
-      setError("Type a formula first, for example [Depth] * 0.3048 or A16 + B16.");
+      pushLine({
+        expression: "(empty formula)",
+        result: "Type a formula first, for example [Depth] * 0.3048 or A16 + B16.",
+        error: true,
+      });
       return;
     }
 
-    const name = newName.trim();
-
     setBusy(true);
-    setError("");
-    setDone("");
 
     try {
       const result = await calculateFormula(fileId, sheet, formula, name);
 
       if (result.saved) {
-        setDone(`Column added: ${name || "Formula result"} = ${formula}. The original file is unchanged.`);
+        pushLine({
+          expression: `= ${formula}`,
+          result: `Column added: ${name || "Formula result"}`,
+          note: "The original file is unchanged.",
+        });
         onApplied();
       } else {
-        setDone(`Answer: ${formatAnswer(result.answer)}   (=${formula}). Nothing was added to the table.`);
+        pushLine({
+          expression: `= ${formula}`,
+          result: formatAnswer(result.answer),
+          note: "Nothing was added to the table.",
+        });
       }
     } catch (failure) {
-      setError(messageOf(failure, "The formula could not be calculated."));
+      pushLine({
+        expression: `= ${formula}`,
+        result: messageOf(failure, "The formula could not be calculated."),
+        error: true,
+      });
     } finally {
       setBusy(false);
     }
@@ -232,9 +253,17 @@ export function FormulasRibbon({
           style={{ ...inputStyle, flex: 1, minWidth: 260, fontFamily: "ui-monospace, Consolas, monospace" }}
         />
         <button className="primary-button" type="button" onClick={apply} disabled={busy}>
-          {busy ? "Calculating…" : "Calculate"}
+          {busy ? "Applying…" : "Apply"}
         </button>
       </div>
+
+      {/* Formula Answer Display, directly after the Apply button */}
+      <RapidAnswerDisplay
+        title="Formula Answer Display"
+        lines={formulaLines}
+        busy={busy}
+        onClear={() => setFormulaLines([])}
+      />
 
       {columns.length > 0 && (
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -262,13 +291,6 @@ export function FormulasRibbon({
         a column (such as [Pb ppm] / 1000) adds a new column with a result for every row. Row numbers follow the sheet's
         stored order, not the current sort. The original file is never changed.
       </small>
-
-      {error && (
-        <div className="inline-error" role="alert">
-          {error}
-        </div>
-      )}
-      {done && <small style={{ ...muted, color: "#39b9b2", fontSize: 13 }}>{done}</small>}
     </section>
   );
 }

@@ -1,6 +1,6 @@
 
 from fastapi import Depends, HTTPException
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.security.http import HTTPBearer, HTTPAuthorizationCredentials
 
 from supabase_client import get_supabase_admin
 

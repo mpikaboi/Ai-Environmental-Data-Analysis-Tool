@@ -31,7 +31,8 @@ except ImportError:
 THREE_D_CHARTS = {"scatter3d", "surface", "mesh", "contour"}
 GRIDDING = {"kriging", "idw", "linear"}
 VARIOGRAMS = {"auto", "linear", "spherical", "exponential", "gaussian"}
-FIT_MODELS = ("linear", "spherical", "exponential", "gaussian")
+# Bounded models only: each levels off at a sill, so the fitted trend cannot run past the data.
+FIT_MODELS = ("spherical", "exponential", "gaussian")
 MIN_GRID = 40
 MAX_GRID = 160
 MIN_NODES = 10
@@ -390,8 +391,11 @@ def interpolate_grid(points: pd.DataFrame, options: dict | None = None):
         dist = _pair_distance(targets, xy)
         details = {}
 
-    if options.get("blank_outside"):
-        estimates = np.where(hull.find_simplex(targets) < 0, np.nan, estimates)
+    # The full map: the rectangle covering the boreholes, with no cut-outs. Values come from the
+    # bounded variogram, so they level off at the data's own range. Blanking is applied only on request.
+    blank_mask = (hull.find_simplex(targets) < 0) if options.get("blank_outside") is True else np.zeros(len(targets), dtype=bool)
+    estimates = np.where(blank_mask, np.nan, estimates)
+    beyond_range = (dist.min(axis=1) > details["range"]) if method == "kriging" else np.zeros(len(targets), dtype=bool)
 
     surface = estimates.reshape(grid_x.shape)
     inside = np.isfinite(surface)
@@ -409,8 +413,8 @@ def interpolate_grid(points: pd.DataFrame, options: dict | None = None):
         "data_max": _round(values.max()),
         "surface_min": _round(np.nanmin(surface)) if inside.any() else None,
         "surface_max": _round(np.nanmax(surface)) if inside.any() else None,
-        "nodes_beyond_range_percent": round(100 * float((nearest > details.get("range", np.inf)).mean()), 1)
-        if "range" in details else None,
+        "blanked_percent": round(100 * float(blank_mask.mean()), 1),
+        "beyond_range_percent": round(100 * float(beyond_range.mean()), 1),
     }
 
     if checks["surface_min"] is not None:
@@ -425,6 +429,55 @@ def interpolate_grid(points: pd.DataFrame, options: dict | None = None):
     return xs, ys, surface, checks
 
 
+MAX_LEVELS = 200
+
+
+def contour_settings(spec: dict) -> dict:
+    """The contour choices the user made. Blank values mean automatic."""
+    major = int(_number(spec, "major_every", 5))
+
+    if not 0 <= major <= 50:
+        raise ValueError("Major line every must be between 0 and 50 (0 turns major lines off).")
+
+    return {
+        "interval": _number(spec, "contour_interval", None),
+        "min": _number(spec, "contour_min", None),
+        "max": _number(spec, "contour_max", None),
+        "fill": spec.get("contour_fill", True) is not False,
+        "labels": spec.get("contour_labels", True) is not False,
+        "major_every": major,
+    }
+
+
+def contour_range(data: pd.DataFrame, settings: dict) -> dict:
+    """The first level, last level and step. Automatic levels stay on round numbers."""
+    low, high = float(data["z"].min()), float(data["z"].max())
+    vmin = settings["min"] if settings["min"] is not None else low
+    vmax = settings["max"] if settings["max"] is not None else high
+
+    if vmin >= vmax:
+        raise ValueError("The contour minimum must be below the maximum.")
+
+    interval = settings["interval"]
+
+    if interval is None:
+        return contour_levels(vmin, vmax)
+
+    if interval <= 0:
+        raise ValueError("The contour interval must be greater than zero.")
+
+    start = math.floor(vmin / interval) * interval
+    end = math.ceil(vmax / interval) * interval
+    count = round((end - start) / interval)
+
+    if count > MAX_LEVELS:
+        raise ValueError(
+            f"This interval would make {count} contour lines. Choose a larger interval (at most {MAX_LEVELS})."
+        )
+
+    return dict(start=round(start, 10), end=round(end, 10), size=interval)
+
+
 def _sample_hover(name: str) -> str:
     return f"x=%{{x:.6g}}<br>y=%{{y:.6g}}<br>{name}=%{{customdata:.6g}}<extra>sample</extra>"
 
@@ -435,7 +488,7 @@ def gridding_options(spec: dict) -> dict:
     return {key: spec[key] for key in keys if spec.get(key) not in (None, "")}
 
 
-def _figure(chart, data, colour_values, colour_title, scale, zname, show_points, options, warnings):
+def _figure(chart, data, colour_values, colour_title, scale, zname, show_points, options, settings, warnings):
     fig = go.Figure()
     checks = None
 
@@ -477,15 +530,64 @@ def _figure(chart, data, colour_values, colour_title, scale, zname, show_points,
 
     elif chart == "contour":
         xs, ys, surface, checks = interpolate_grid(data, options)
-        levels = contour_levels(float(data["z"].min()), float(data["z"].max()))
+        levels = contour_range(data, settings)
+        dark_lines = settings["fill"]
+
+        if settings["fill"]:
+            fig.add_contour(
+                x=xs, y=ys, z=surface, name="Fill",
+                colorscale=scale,
+                colorbar=dict(title=zname),
+                contours=dict(coloring="heatmap", showlines=False, showlabels=False, **levels),
+                line=dict(width=0),
+                connectgaps=False,
+            )
+
+        minor_line = dict(width=1)
+
+        if dark_lines:
+            minor_line["color"] = "rgba(15, 29, 36, 0.55)"
+
+        major_every = settings["major_every"]
 
         fig.add_contour(
-            x=xs, y=ys, z=surface,
+            x=xs, y=ys, z=surface, name="Contours",
             colorscale=scale,
+            showscale=not settings["fill"],
             colorbar=dict(title=zname),
-            line=dict(width=1),
-            contours=dict(coloring="heatmap", showlabels=True, labelfont=dict(size=10), **levels),
+            contours=dict(
+                coloring="lines",
+                showlabels=settings["labels"] and major_every == 0,
+                labelfont=dict(size=10),
+                **levels,
+            ),
+            line=minor_line,
+            connectgaps=False,
         )
+
+        if major_every:
+            major_step = levels["size"] * major_every
+            major_start = math.ceil(levels["start"] / major_step) * major_step
+            major_line = dict(width=2.4)
+
+            if dark_lines:
+                major_line["color"] = "#0f1d24"
+
+            fig.add_contour(
+                x=xs, y=ys, z=surface, name="Major contours",
+                colorscale=scale,
+                showscale=False,
+                contours=dict(
+                    coloring="lines",
+                    showlabels=settings["labels"],
+                    labelfont=dict(size=11),
+                    start=major_start,
+                    end=levels["end"],
+                    size=major_step,
+                ),
+                line=major_line,
+                connectgaps=False,
+            )
 
         if show_points:
             fig.add_scatter(
@@ -500,10 +602,10 @@ def _figure(chart, data, colour_values, colour_title, scale, zname, show_points,
             "Contours and surfaces are drawn only where there is data."
         )
 
-    if checks is not None and checks.get("nodes_beyond_range_percent"):
+    if checks is not None and checks.get("blanked_percent"):
         warnings.append(
-            f"{checks['nodes_beyond_range_percent']}% of the grid is farther from any sample than the variogram range. "
-            "There the kriged values drift toward the average of the data."
+            f"{checks['blanked_percent']}% of the grid is left blank: outside the borehole outline, or beyond "
+            "the variogram range from every borehole."
         )
 
     if checks is not None and checks.get("best_model"):
@@ -539,7 +641,8 @@ def build_three_d(frame: pd.DataFrame, spec: dict) -> dict:
     if camera_name not in CAMERAS:
         raise ValueError("Choose a camera: isometric, top, front or side.")
 
-    fig, checks = _figure(chart, data, colour_values, colour_title, scale, str(z), show_points, options, warnings)
+    settings = contour_settings(spec)
+    fig, checks = _figure(chart, data, colour_values, colour_title, scale, str(z), show_points, options, settings, warnings)
 
     layout = {
         "template": "plotly_dark" if spec.get("theme") == "dark" else "plotly_white",

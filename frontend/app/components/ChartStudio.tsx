@@ -151,6 +151,9 @@ const CHART_INFO: Record<ChartType, { label: string; help: string; needs: Needs 
   },
 };
 
+/** Charts that plot individual points, so their points can be named (for example by borehole ID). */
+const POINT_CHARTS = new Set<ChartType>(["scatter", "scatter3d", "contour", "surface", "animated_scatter", "animated_3d", "animated_surface"]);
+
 const AGGREGATES: Aggregate[] = ["mean", "median", "sum", "count", "min", "max"];
 const FILTER_OPERATORS = [
   { value: "=", label: "equals" },
@@ -264,7 +267,14 @@ export function ChartStudio({
   const [trendline, setTrendline] = useState(false);
   const [legend, setLegend] = useState(true);
   const [colourscale, setColourscale] = useState("Viridis");
+  const [contourInterval, setContourInterval] = useState("");
+  const [contourMin, setContourMin] = useState("");
+  const [contourMax, setContourMax] = useState("");
+  const [majorEvery, setMajorEvery] = useState("5");
+  const [contourFill, setContourFill] = useState(true);
+  const [contourLabels, setContourLabels] = useState(true);
   const [camera, setCamera] = useState<Camera>("isometric");
+  const [pointLabel, setPointLabel] = useState("");
   const [dark, setDark] = useState(false);
 
   const [busy, setBusy] = useState(false);
@@ -395,6 +405,7 @@ export function ChartStudio({
         setRowStart("");
         setRowEnd("");
         setFilters([]);
+        setPointLabel("");
       })
       .catch((failure) => {
         if (current) setSchemaError(messageOf(failure, "Could not read this dataset."));
@@ -495,7 +506,18 @@ export function ChartStudio({
       trendline: needs.trendline ? trendline : undefined,
       colourscale: needs.colourscale ? colourscale : undefined,
       camera: needs.camera ? camera : undefined,
-      columns: columns.length ? columns : undefined,
+      contour_interval: chart === "contour" && contourInterval ? Number(contourInterval) : undefined,
+      contour_min: chart === "contour" && contourMin ? Number(contourMin) : undefined,
+      contour_max: chart === "contour" && contourMax ? Number(contourMax) : undefined,
+      contour_fill: chart === "contour" ? contourFill : undefined,
+      contour_labels: chart === "contour" ? contourLabels : undefined,
+      major_every: chart === "contour" && majorEvery !== "" ? Number(majorEvery) : undefined,
+      point_label: POINT_CHARTS.has(chart) && pointLabel ? pointLabel : undefined,
+      columns: columns.length
+        ? POINT_CHARTS.has(chart) && pointLabel && !columns.includes(pointLabel)
+          ? [...columns, pointLabel]
+          : columns
+        : undefined,
       row_start: rowStart ? Number(rowStart) : undefined,
       row_end: rowEnd ? Number(rowEnd) : undefined,
       filters: filters
@@ -821,6 +843,38 @@ export function ChartStudio({
                 </label>
               )}
 
+              {chart === "contour" && (
+                <>
+                  <label style={{ display: "grid", gap: 6 }}>
+                    <span style={sectionLabel}>Interval between lines</span>
+                    <input type="number" min={0} step="any" value={contourInterval} placeholder="Auto"
+                      onChange={(event) => setContourInterval(event.target.value)} style={{ ...inputStyle, width: 120 }} />
+                  </label>
+                  <label style={{ display: "grid", gap: 6 }}>
+                    <span style={sectionLabel}>Minimum</span>
+                    <input type="number" step="any" value={contourMin} placeholder="Data minimum"
+                      onChange={(event) => setContourMin(event.target.value)} style={{ ...inputStyle, width: 130 }} />
+                  </label>
+                  <label style={{ display: "grid", gap: 6 }}>
+                    <span style={sectionLabel}>Maximum</span>
+                    <input type="number" step="any" value={contourMax} placeholder="Data maximum"
+                      onChange={(event) => setContourMax(event.target.value)} style={{ ...inputStyle, width: 130 }} />
+                  </label>
+                  <label style={{ display: "grid", gap: 6 }}>
+                    <span style={sectionLabel}>Major line every</span>
+                    <input type="number" min={0} max={50} value={majorEvery} placeholder="0 = off"
+                      onChange={(event) => setMajorEvery(event.target.value)} style={{ ...inputStyle, width: 110 }} />
+                  </label>
+                  <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+                    <input type="checkbox" checked={contourFill} onChange={(event) => setContourFill(event.target.checked)} />
+                    Fill between contours
+                  </label>
+                  <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+                    <input type="checkbox" checked={contourLabels} onChange={(event) => setContourLabels(event.target.checked)} />
+                    Label contours
+                  </label>
+                </>
+)}
               {needs.camera && (
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={sectionLabel}>Camera view</span>
@@ -847,6 +901,19 @@ export function ChartStudio({
                 </label>
               )}
 
+              {POINT_CHARTS.has(chart) && (
+                <label style={{ display: "grid", gap: 6 }}>
+                  <span style={sectionLabel}>Label points with</span>
+                  <select value={pointLabel} onChange={(event) => setPointLabel(event.target.value)} style={inputStyle}>
+                    <option value="">No labels</option>
+                    {fields.map((field) => (
+                      <option key={field.name} value={field.name}>
+                        {field.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               {needs.bins && (
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={sectionLabel}>Number of bins</span>
@@ -896,11 +963,6 @@ export function ChartStudio({
             spec={currentSpec()}
             onSendToChat={onSendToChat}
           />
-          {result.warnings.map((note, index) => (
-            <small key={index} style={{ color: "#d6a536" }}>
-              {note}
-            </small>
-          ))}
 
           <div style={{ width: "100%", minWidth: 0 }}>
             <Plot

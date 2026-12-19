@@ -1,254 +1,868 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import "leaflet/dist/leaflet.css";
-import { geoFetch, type KmlResult } from "../../lib/geoApi";
+/* eslint-disable @typescript-eslint/no-explicit-any */
 
-const card = {
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { dangerButton } from "./viewKit";
+import { LocationSearch, type PlaceResult } from "./LocationSearch";
+
+const CESIUM_VERSION = "1.124.0";
+const CESIUM_CDN = `https://cdn.jsdelivr.net/npm/cesium@${CESIUM_VERSION}/Build/Cesium/`;
+const ION_TOKEN = process.env.NEXT_PUBLIC_CESIUM_ION_TOKEN ?? "";
+const SECTION_SAMPLES = 120;
+const EARTH_RADIUS_M = 6371008.8;
+const ACCENT = "#00f0c0";
+
+type Tool = "none" | "coords" | "distance" | "area" | "section";
+type BaseKey = "satellite" | "streets";
+type DataLayer = { id: string; name: string; file: File; source: any; visible: boolean };
+type Readout = { title: string; lines: string[] } | null;
+type Profile = { distances: number[]; heights: number[] } | null;
+
+const TOOLS: { id: Exclude<Tool, "none">; label: string; hint: string }[] = [
+  { id: "coords", label: "Coordinates", hint: "Click the globe to read latitude, longitude and height, and place a label." },
+  { id: "distance", label: "Distance", hint: "Click points along a path. Press Finish or double-click to complete." },
+  { id: "area", label: "Area", hint: "Click the corners of an area. Press Finish or double-click to close it." },
+  { id: "section", label: "Section", hint: "Click points along a line, then Finish to draw the elevation profile." },
+];
+
+const BASE_LAYERS: Record<BaseKey, { label: string; url: string; credit: string }> = {
+  satellite: {
+    label: "Satellite",
+    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    credit: "Tiles © Esri",
+  },
+  streets: {
+    label: "Streets",
+    url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    credit: "© OpenStreetMap contributors",
+  },
+};
+
+const smallLabel: CSSProperties = {
+  color: "var(--muted)",
+  fontSize: 9,
+  letterSpacing: 1.3,
+  textTransform: "uppercase",
+};
+
+const smallButton: CSSProperties = { fontSize: 12, padding: "5px 10px" };
+const hintText: CSSProperties = { margin: 0, fontSize: 12, color: "var(--muted)" };
+const divider: CSSProperties = { width: 1, height: 22, background: "var(--border)" };
+const card: CSSProperties = {
   border: "1px solid var(--border)",
   borderRadius: 12,
+  padding: 12,
+  display: "grid",
+  gap: 6,
+  fontSize: 12,
+};
+
+const sideMenu: CSSProperties = {
+  position: "absolute",
+  top: "100%",
+  left: 0,
+  zIndex: 30,
+  minWidth: 220,
+  display: "grid",
+  gap: 4,
+  padding: 6,
+  borderRadius: 12,
+  border: "1px solid var(--border)",
+  boxShadow: "var(--modal-shadow)",
   background: "var(--surface)",
-  padding: 16,
-} as const;
+};
 
-function escapeHtml(value: unknown): string {
-  return String(value ?? "").replace(/[&<>"']/g, (c) =>
-    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string,
-  );
-}
-
-function popupHtml(props: Record<string, unknown>): string {
-  const rows = Object.entries(props)
-    .filter(([key]) => key !== "geometry_type")
-    .slice(0, 20)
-    .map(([k, v]) => `<tr><td><b>${escapeHtml(k)}</b></td><td>${escapeHtml(v)}</td></tr>`)
-    .join("");
-  return `<table style="font-size:12px">${rows}</table>`;
+function formatDistance(metres: number) {
+  return metres >= 1000 ? `${(metres / 1000).toFixed(3)} km` : `${metres.toFixed(1)} m`;
 }
 
 function formatArea(m2: number) {
-  return m2 >= 1e6 ? `${(m2 / 1e6).toFixed(3)} km²` : `${(m2 / 1e4).toFixed(2)} ha`;
+  if (m2 >= 1e6) return `${(m2 / 1e6).toFixed(3)} km²`;
+  if (m2 >= 1e4) return `${(m2 / 1e4).toFixed(2)} ha`;
+  return `${m2.toFixed(1)} m²`;
+}
+
+/** Area of a polygon from its corners. Accurate for areas up to a few square kilometres. */
+function polygonAreaM2(lonLat: [number, number][]) {
+  if (lonLat.length < 3) return 0;
+
+  const lat0 = lonLat.reduce((sum, point) => sum + point[1], 0) / lonLat.length;
+  const perDegree = (Math.PI / 180) * EARTH_RADIUS_M;
+  const kx = Math.cos((lat0 * Math.PI) / 180) * perDegree;
+  const ky = perDegree;
+  const projected = lonLat.map(([lon, lat]) => [lon * kx, lat * ky] as [number, number]);
+
+  let sum = 0;
+
+  for (let i = 0; i < projected.length; i++) {
+    const [x1, y1] = projected[i];
+    const [x2, y2] = projected[(i + 1) % projected.length];
+    sum += x1 * y2 - x2 * y1;
+  }
+
+  return Math.abs(sum) / 2;
+}
+
+function toDegrees(Cesium: any, cartesian: any) {
+  const c = Cesium.Cartographic.fromCartesian(cartesian);
+  return {
+    lat: Cesium.Math.toDegrees(c.latitude),
+    lon: Cesium.Math.toDegrees(c.longitude),
+    h: c.height ?? 0,
+  };
+}
+
+function lonLatOf(Cesium: any, points: any[]): [number, number][] {
+  return points.map((point) => {
+    const d = toDegrees(Cesium, point);
+    return [d.lon, d.lat] as [number, number];
+  });
+}
+
+/** Removes repeated clicks on the same spot (a double-click places the point twice). */
+function dedupe(Cesium: any, points: any[]) {
+  return points.filter((point, i) => i === 0 || Cesium.Cartesian3.distance(points[i - 1], point) > 0.5);
+}
+
+/** Length along the surface of the globe, following each leg of the path. */
+function geodesicLength(Cesium: any, points: any[]) {
+  let total = 0;
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const geodesic = new Cesium.EllipsoidGeodesic(
+      Cesium.Cartographic.fromCartesian(points[i]),
+      Cesium.Cartographic.fromCartesian(points[i + 1]),
+    );
+    total += geodesic.surfaceDistance;
+  }
+
+  return total;
+}
+
+/** Samples the terrain evenly along the drawn path. */
+async function buildProfile(Cesium: any, viewer: any, points: any[]) {
+  const legs: { geodesic: any; length: number }[] = [];
+  let total = 0;
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const geodesic = new Cesium.EllipsoidGeodesic(
+      Cesium.Cartographic.fromCartesian(points[i]),
+      Cesium.Cartographic.fromCartesian(points[i + 1]),
+    );
+    legs.push({ geodesic, length: geodesic.surfaceDistance });
+    total += geodesic.surfaceDistance;
+  }
+
+  const samples: any[] = [];
+  const distances: number[] = [];
+
+  for (let k = 0; k <= SECTION_SAMPLES; k++) {
+    const target = (total * k) / SECTION_SAMPLES;
+    let acc = 0;
+    let leg = legs[legs.length - 1];
+    let fraction = 1;
+
+    for (const item of legs) {
+      if (target <= acc + item.length) {
+        leg = item;
+        fraction = item.length ? (target - acc) / item.length : 0;
+        break;
+      }
+      acc += item.length;
+    }
+
+    samples.push(leg.geodesic.interpolateUsingFraction(fraction, new Cesium.Cartographic()));
+    distances.push(target);
+  }
+
+  const sampled = await viewer.scene.sampleHeightMostDetailed(samples);
+  const heights = sampled.map((point: any) => point.height ?? 0);
+
+  return { distances, heights };
+}
+
+/** Loads Cesium from the CDN once, and reuses it on later visits. */
+function loadCesium(): Promise<any> {
+  const scope = window as any;
+
+  if (scope.Cesium) return Promise.resolve(scope.Cesium);
+
+  scope.CESIUM_BASE_URL = CESIUM_CDN;
+
+  if (!document.querySelector("link[data-cesium]")) {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = `${CESIUM_CDN}Widgets/widgets.css`;
+    link.dataset.cesium = "true";
+    document.head.appendChild(link);
+  }
+
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = `${CESIUM_CDN}Cesium.js`;
+    script.async = true;
+    script.onload = () => {
+      if (ION_TOKEN) scope.Cesium.Ion.defaultAccessToken = ION_TOKEN;
+      resolve(scope.Cesium);
+    };
+    script.onerror = () => reject(new Error("Cesium could not be downloaded. Check your internet connection."));
+    document.head.appendChild(script);
+  });
+}
+
+/** The elevation profile drawn as a simple line chart. */
+function ProfileChart({ profile }: { profile: NonNullable<Profile> }) {
+  const width = 640;
+  const height = 200;
+  const pad = 40;
+  const { distances, heights } = profile;
+
+  let low = Math.min(...heights);
+  let high = Math.max(...heights);
+  if (high - low < 1) {
+    low -= 0.5;
+    high += 0.5;
+  }
+
+  const maxDistance = distances[distances.length - 1] || 1;
+  const x = (d: number) => pad + (d / maxDistance) * (width - pad * 2);
+  const y = (v: number) => height - pad - ((v - low) / (high - low)) * (height - pad * 2);
+  const line = distances.map((d, i) => `${x(d)},${y(heights[i])}`).join(" ");
+
+  return (
+    <svg viewBox={`0 0 ${width} ${height}`} width="100%" role="img" aria-label="Elevation profile">
+      <line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} stroke="currentColor" opacity={0.35} />
+      <line x1={pad} y1={pad} x2={pad} y2={height - pad} stroke="currentColor" opacity={0.35} />
+      <polyline points={line} fill="none" stroke={ACCENT} strokeWidth={2} />
+      <text x={pad} y={height - 12} fontSize="11" fill="currentColor">0 km</text>
+      <text x={width - pad} y={height - 12} fontSize="11" textAnchor="end" fill="currentColor">
+        {(maxDistance / 1000).toFixed(2)} km
+      </text>
+      <text x={6} y={pad + 4} fontSize="11" fill="currentColor">{high.toFixed(1)} m</text>
+      <text x={6} y={height - pad} fontSize="11" fill="currentColor">{low.toFixed(1)} m</text>
+    </svg>
+  );
+}
+
+/** A small Attach button. Hovering it opens a menu with the upload option. */
+function AttachMenu({ disabled, onUpload }: { disabled: boolean; onUpload: () => void }) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div style={{ position: "relative" }} onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+      <button
+        className="secondary-button"
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={() => setOpen((value) => !value)}
+        style={smallButton}
+      >
+        Attach
+      </button>
+
+      {open && (
+        <div role="menu" style={sideMenu}>
+          <button
+            type="button"
+            role="menuitem"
+            className="add-menu-item"
+            onClick={() => {
+              setOpen(false);
+              onUpload();
+            }}
+          >
+            <strong>Upload KML / KMZ</strong>
+            <small>Add a layer to the map</small>
+          </button>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => void }) {
-  const [result, setResult] = useState<KmlResult | null>(null);
-  const [file, setFile] = useState<File | null>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const viewerRef = useRef<any>(null);
+  const cesiumRef = useRef<any>(null);
+  const pointsRef = useRef<any[]>([]);
+  const draftRef = useRef<any[]>([]);
+  const measureRef = useRef<any[]>([]);
+  const searchPinRef = useRef<any>(null);
+
+  const [ready, setReady] = useState(false);
+  const [base, setBase] = useState<BaseKey>("satellite");
+  const [tool, setTool] = useState<Tool>("none");
+  const [layers, setLayers] = useState<DataLayer[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const mapRef = useRef<HTMLDivElement | null>(null);
+  const [result, setResult] = useState<Readout>(null);
+  const [profile, setProfile] = useState<Profile>(null);
+  const [pointCount, setPointCount] = useState(0);
 
+  // Create the globe once, on the client only.
   useEffect(() => {
-    if (!result || !mapRef.current) return;
-    let map: import("leaflet").Map | undefined;
     let cancelled = false;
 
     (async () => {
-      const Leaflet = (await import("leaflet")).default;
-      if (cancelled || !mapRef.current) return;
+      const Cesium = await loadCesium();
+      if (cancelled || !hostRef.current) return;
 
-      map = Leaflet.map(mapRef.current);
-      const satellite = Leaflet.tileLayer(
-        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        { attribution: "Tiles © Esri", maxZoom: 19 },
-      );
-      const streets = Leaflet.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        attribution: "© OpenStreetMap contributors",
-        maxZoom: 19,
+      const viewer = new Cesium.Viewer(hostRef.current, {
+        baseLayer: false,
+        baseLayerPicker: false,
+        geocoder: false,
+        animation: false,
+        timeline: false,
+        navigationHelpButton: false,
+        infoBox: true,
+        selectionIndicator: true,
       });
-      satellite.addTo(map);
 
-      Leaflet.geoJSON(result.geojson as never, {
-        style: () => ({ color: "#65d6c3", weight: 2, fillOpacity: 0.2 }),
-        pointToLayer: (_feature, latlng) =>
-          Leaflet.circleMarker(latlng, {
-            radius: 6,
-            color: "#65d6c3",
-            fillColor: "#65d6c3",
-            fillOpacity: 0.85,
-          }),
-        onEachFeature: (feature, layer) => {
-          layer.bindPopup(popupHtml((feature as { properties: Record<string, unknown> }).properties));
-        },
-      }).addTo(map);
+      viewer.scene.globe.depthTestAgainstTerrain = true;
 
-      Leaflet.control.layers({ Satellite: satellite, Streets: streets }).addTo(map);
-
-      if (result.bbox) {
-        const [w, s, e, n] = result.bbox;
-        map.fitBounds(
-          [[s, w], [n, e]],
-          { padding: [28, 28], maxZoom: 16 },
-        );
-      } else {
-        map.setView([0, 0], 2);
+      if (ION_TOKEN) {
+        try {
+          viewer.terrainProvider = await Cesium.createWorldTerrainAsync();
+        } catch {
+          /* the globe keeps flat terrain if the token cannot load world terrain */
+        }
       }
-    })();
+
+      if (cancelled) {
+        viewer.destroy();
+        return;
+      }
+
+      cesiumRef.current = Cesium;
+      viewerRef.current = viewer;
+      setReady(true);
+    })().catch((failure) => {
+      setError(failure instanceof Error ? failure.message : "The globe could not be loaded.");
+    });
 
     return () => {
       cancelled = true;
-      map?.remove();
+      viewerRef.current?.destroy();
+      viewerRef.current = null;
+      cesiumRef.current = null;
     };
-  }, [result]);
+  }, []);
 
-  async function handleFile(selected: File) {
+  // Apply the chosen base map whenever it changes.
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    const Cesium = cesiumRef.current;
+    if (!ready || !viewer || !Cesium) return;
+
+    const choice = BASE_LAYERS[base];
+    viewer.imageryLayers.removeAll();
+    viewer.imageryLayers.addImageryProvider(
+      new Cesium.UrlTemplateImageryProvider({ url: choice.url, maximumLevel: 19, credit: choice.credit }),
+    );
+  }, [base, ready]);
+
+  // Clicks on the globe, for the active tool.
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    const Cesium = cesiumRef.current;
+    if (!ready || !viewer || !Cesium || tool === "none") return;
+
+    const handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
+    handler.setInputAction((event: any) => handleClick(event.position), Cesium.ScreenSpaceEventType.LEFT_CLICK);
+    handler.setInputAction(() => finishMeasure(), Cesium.ScreenSpaceEventType.LEFT_DOUBLE_CLICK);
+
+    return () => handler.destroy();
+  }, [ready, tool]);
+
+  function pickPoint(position: any) {
+    const viewer = viewerRef.current;
+    let picked: any;
+
+    try {
+      picked = viewer.scene.pickPosition(position);
+    } catch {
+      picked = undefined;
+    }
+
+    return picked ?? viewer.camera.pickEllipsoid(position, viewer.scene.globe.ellipsoid);
+  }
+
+  function removeEntities(list: any[]) {
+    const viewer = viewerRef.current;
+    list.forEach((entity) => viewer?.entities.remove(entity));
+  }
+
+  function clearDraft() {
+    removeEntities(draftRef.current);
+    draftRef.current = [];
+    pointsRef.current = [];
+    setPointCount(0);
+  }
+
+  /** Redraws the points and line (or area) being measured. */
+  function drawDraft() {
+    const viewer = viewerRef.current;
+    const Cesium = cesiumRef.current;
+    if (!viewer || !Cesium) return;
+
+    removeEntities(draftRef.current);
+
+    const points = pointsRef.current;
+    const colour = Cesium.Color.fromCssColorString(ACCENT);
+
+    const created: any[] = points.map((point) =>
+      viewer.entities.add({
+        position: point,
+        point: {
+          pixelSize: 8,
+          color: colour,
+          outlineColor: Cesium.Color.BLACK,
+          outlineWidth: 1,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      }),
+    );
+
+    if (tool === "area" && points.length >= 3) {
+      created.push(
+        viewer.entities.add({
+          polygon: {
+            hierarchy: new Cesium.PolygonHierarchy(points),
+            material: colour.withAlpha(0.25),
+            outline: true,
+            outlineColor: colour,
+          },
+        }),
+      );
+    } else if (points.length >= 2) {
+      created.push(
+        viewer.entities.add({
+          polyline: { positions: points, width: 3, material: colour, clampToGround: true },
+        }),
+      );
+    }
+
+    draftRef.current = created;
+  }
+
+  /** Shows the running total while the user is still adding points. */
+  function refreshLive() {
+    const Cesium = cesiumRef.current;
+    const points = pointsRef.current;
+    if (!Cesium) return;
+
+    if (tool === "distance") {
+      setResult(
+        points.length < 2
+          ? { title: "Distance", lines: ["Click a second point to start measuring."] }
+          : {
+              title: "Distance",
+              lines: [
+                `Points ${points.length}`,
+                `Total ${formatDistance(geodesicLength(Cesium, points))}`,
+                "Press Finish or double-click to complete.",
+              ],
+            },
+      );
+    } else if (tool === "area") {
+      setResult(
+        points.length < 3
+          ? { title: "Area", lines: ["Click at least three corners."] }
+          : {
+              title: "Area",
+              lines: [
+                `Corners ${points.length}`,
+                `Area ${formatArea(polygonAreaM2(lonLatOf(Cesium, points)))}`,
+                "Press Finish or double-click to close the area.",
+              ],
+            },
+      );
+    } else if (tool === "section") {
+      setResult(
+        points.length < 2
+          ? { title: "Section", lines: ["Click at least two points to draw a line."] }
+          : {
+              title: "Section",
+              lines: [
+                `Points ${points.length}`,
+                `Length ${formatDistance(geodesicLength(Cesium, points))}`,
+                "Press Finish to draw the elevation profile.",
+              ],
+            },
+      );
+    }
+  }
+
+  function handleClick(position: any) {
+    const viewer = viewerRef.current;
+    const Cesium = cesiumRef.current;
+    if (!viewer || !Cesium || tool === "none") return;
+
+    const point = pickPoint(position);
+    if (!point) return;
+
+    if (tool === "coords") {
+      const d = toDegrees(Cesium, point);
+
+      measureRef.current.push(
+        viewer.entities.add({
+          position: point,
+          point: {
+            pixelSize: 8,
+            color: Cesium.Color.fromCssColorString(ACCENT),
+            outlineColor: Cesium.Color.BLACK,
+            outlineWidth: 1,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+          label: {
+            text: `${d.lat.toFixed(5)}, ${d.lon.toFixed(5)}`,
+            font: "12px sans-serif",
+            pixelOffset: new Cesium.Cartesian2(0, -14),
+            fillColor: Cesium.Color.WHITE,
+            showBackground: true,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+        }),
+      );
+
+      setResult({
+        title: "Coordinates",
+        lines: [
+          `Latitude ${d.lat.toFixed(6)}°`,
+          `Longitude ${d.lon.toFixed(6)}°`,
+          `Height ${d.h.toFixed(1)} m`,
+          ...(ION_TOKEN ? [] : ["Heights are flat until a terrain token is added."]),
+        ],
+      });
+      return;
+    }
+
+    pointsRef.current = [...pointsRef.current, point];
+    setPointCount(pointsRef.current.length);
+    drawDraft();
+    refreshLive();
+  }
+
+  /** Completes the measurement in progress and keeps it on the globe until Clear. */
+  async function finishMeasure() {
+    const viewer = viewerRef.current;
+    const Cesium = cesiumRef.current;
+    if (!viewer || !Cesium || tool === "none" || tool === "coords") return;
+
+    const points = dedupe(Cesium, pointsRef.current);
+
+    try {
+      if (tool === "distance" && points.length >= 2) {
+        setResult({
+          title: "Distance",
+          lines: [`Points ${points.length}`, `Total ${formatDistance(geodesicLength(Cesium, points))}`],
+        });
+      } else if (tool === "area" && points.length >= 3) {
+        setResult({
+          title: "Area",
+          lines: [`Corners ${points.length}`, `Area ${formatArea(polygonAreaM2(lonLatOf(Cesium, points)))}`],
+        });
+      } else if (tool === "section" && points.length >= 2) {
+        const built = await buildProfile(Cesium, viewer, points);
+        const heights: number[] = built.heights;
+        const low = Math.min(...heights);
+        const high = Math.max(...heights);
+
+        setProfile(built);
+        setResult({
+          title: "Section",
+          lines: [
+            `Length ${formatDistance(geodesicLength(Cesium, points))}`,
+            `Min ${low.toFixed(1)} m · Max ${high.toFixed(1)} m`,
+            `Relief ${(high - low).toFixed(1)} m${ION_TOKEN ? "" : " (flat terrain: add a token for real relief)"}`,
+          ],
+        });
+      } else {
+        setResult({
+          title: tool === "area" ? "Area" : tool === "section" ? "Section" : "Distance",
+          lines: ["Not enough points to finish. Click more points, or press Clear."],
+        });
+        clearDraft();
+        return;
+      }
+
+      measureRef.current.push(...draftRef.current);
+      draftRef.current = [];
+      pointsRef.current = [];
+      setPointCount(0);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "The measurement could not be completed.");
+    }
+  }
+
+  function undoPoint() {
+    pointsRef.current = pointsRef.current.slice(0, -1);
+    setPointCount(pointsRef.current.length);
+    drawDraft();
+    refreshLive();
+  }
+
+  function clearAll() {
+    clearDraft();
+    removeEntities(measureRef.current);
+    measureRef.current = [];
+    setResult(null);
+    setProfile(null);
+  }
+
+  function chooseTool(next: Tool) {
+    clearDraft();
+    setResult(null);
+    setProfile(null);
+    setTool(tool === next ? "none" : next);
+  }
+
+  async function addKml(file: File) {
+    const viewer = viewerRef.current;
+    const Cesium = cesiumRef.current;
+    if (!viewer || !Cesium) return;
+
     setBusy(true);
     setError("");
-    setResult(null);
+
     try {
-      const form = new FormData();
-      form.append("file", selected, selected.name);
-      const data = await geoFetch<KmlResult>("/kml/analyze", { method: "POST", body: form });
-      setFile(selected);
-      setResult(data);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not analyse this file.");
+      const source = await Cesium.KmlDataSource.load(file, {
+        camera: viewer.scene.camera,
+        canvas: viewer.scene.canvas,
+        clampToGround: true,
+      });
+
+      await viewer.dataSources.add(source);
+
+      setLayers((previous) => [
+        ...previous,
+        { id: `${Date.now()}-${Math.random()}`, name: file.name, file, source, visible: true },
+      ]);
+
+      viewer.flyTo(source);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "This KML or KMZ file could not be read.");
     } finally {
       setBusy(false);
     }
   }
 
-  function downloadOriginal() {
-    if (!file) return;
-    const url = URL.createObjectURL(file);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = file.name;
-    a.click();
-    URL.revokeObjectURL(url);
+  function toggleLayer(layer: DataLayer) {
+    layer.source.show = !layer.visible;
+    setLayers((previous) =>
+      previous.map((item) => (item.id === layer.id ? { ...item, visible: !item.visible } : item)),
+    );
   }
 
+  function zoomTo(layer: DataLayer) {
+    viewerRef.current?.flyTo(layer.source);
+  }
+
+  function removeLayer(layer: DataLayer) {
+    viewerRef.current?.dataSources.remove(layer.source, true);
+    setLayers((previous) => previous.filter((item) => item.id !== layer.id));
+  }
+
+  /** Flies the globe to a searched place, and drops a pin on it. */
+  function flyToPlace(place: PlaceResult) {
+    const viewer = viewerRef.current;
+    const Cesium = cesiumRef.current;
+    if (!viewer || !Cesium) return;
+
+    if (searchPinRef.current) viewer.entities.remove(searchPinRef.current);
+
+    searchPinRef.current = viewer.entities.add({
+      position: Cesium.Cartesian3.fromDegrees(place.lon, place.lat, 0),
+      point: {
+        pixelSize: 10,
+        color: Cesium.Color.fromCssColorString(ACCENT),
+        outlineColor: Cesium.Color.BLACK,
+        outlineWidth: 1,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+      },
+      label: {
+        text: place.label.slice(0, 40),
+        font: "12px sans-serif",
+        pixelOffset: new Cesium.Cartesian2(0, -14),
+        fillColor: Cesium.Color.WHITE,
+        showBackground: true,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+      },
+    });
+
+    if (place.bbox) {
+      const [south, north, west, east] = place.bbox;
+      viewer.camera.flyTo({ destination: Cesium.Rectangle.fromDegrees(west, south, east, north), duration: 2 });
+    } else {
+      viewer.camera.flyTo({ destination: Cesium.Cartesian3.fromDegrees(place.lon, place.lat, 3000), duration: 2 });
+    }
+  }
+
+  const activeTool = TOOLS.find((item) => item.id === tool);
+
   return (
-    <div style={{ display: "grid", gap: 16 }}>
-      <div style={{ ...card, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-        <label
-          style={{
-            padding: "9px 16px",
-            borderRadius: 9,
-            cursor: busy ? "wait" : "pointer",
-            background: "var(--accent-text)",
-            color: "#0a1822",
-            fontWeight: 700,
-            fontSize: 13,
-          }}
-        >
-          {busy ? "Analysing…" : "Upload KML / KMZ"}
-          <input
-            type="file"
-            accept=".kml,.kmz"
-            hidden
-            disabled={busy}
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) handleFile(f);
-              e.target.value = "";
-            }}
-          />
-        </label>
-        {file && (
-          <>
-            <button type="button" onClick={downloadOriginal} style={{ fontSize: 13, padding: "8px 12px" }}>
-              Download KML
-            </button>
-            {onSendToChat && (
-              <button
-                type="button"
-                onClick={() => onSendToChat(file)}
-                style={{ fontSize: 13, padding: "8px 12px" }}
-              >
-                Send to AI Geologist
-              </button>
-            )}
-            <a
-              href="https://earth.google.com/web/"
-              target="_blank"
-              rel="noopener noreferrer"
-              style={{ fontSize: 13, color: "var(--accent-text)" }}
-            >
-              Open Google Earth ↗
-            </a>
-          </>
-        )}
-        {error && <span role="alert" style={{ color: "#ff8a8a", fontSize: 13 }}>{error}</span>}
+    <div style={{ display: "grid", gap: 12 }}>
+      <input
+        ref={fileRef}
+        type="file"
+        accept=".kml,.kmz"
+        hidden
+        disabled={busy}
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          if (file) addKml(file);
+          event.target.value = "";
+        }}
+      />
+
+      <LocationSearch onSelect={flyToPlace} />
+
+      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <AttachMenu disabled={!ready || busy} onUpload={() => fileRef.current?.click()} />
+
+        <span style={divider} />
+
+        {(Object.keys(BASE_LAYERS) as BaseKey[]).map((key) => (
+          <button
+            key={key}
+            type="button"
+            className={base === key ? "primary-button" : "secondary-button"}
+            style={smallButton}
+            onClick={() => setBase(key)}
+          >
+            {BASE_LAYERS[key].label}
+          </button>
+        ))}
+
+        {!ready && !error && <small style={{ color: "var(--muted)" }}>Loading the globe…</small>}
+        {busy && <small style={{ color: "var(--muted)" }}>Loading layer…</small>}
       </div>
 
-      {result && (
-        <>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 12 }}>
-            <div style={card}>
-              <p style={{ margin: 0, fontSize: 12, opacity: 0.6 }}>Placemarks</p>
-              <p style={{ margin: "4px 0 0", fontSize: 24, fontWeight: 700 }}>{result.placemark_count}</p>
-            </div>
-            <div style={card}>
-              <p style={{ margin: 0, fontSize: 12, opacity: 0.6 }}>Line length</p>
-              <p style={{ margin: "4px 0 0", fontSize: 24, fontWeight: 700 }}>
-                {(result.total_line_length_m / 1000).toFixed(2)} km
-              </p>
-            </div>
-            <div style={card}>
-              <p style={{ margin: 0, fontSize: 12, opacity: 0.6 }}>Polygon area</p>
-              <p style={{ margin: "4px 0 0", fontSize: 24, fontWeight: 700 }}>
-                {formatArea(result.total_polygon_area_m2)}
-              </p>
-            </div>
-            <div style={card}>
-              <p style={{ margin: 0, fontSize: 12, opacity: 0.6 }}>Geometry</p>
-              <p style={{ margin: "4px 0 0", fontSize: 13 }}>
-                {Object.entries(result.feature_counts).map(([k, v]) => `${k} ${v}`).join(" · ") || "none"}
-              </p>
-            </div>
-          </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <span style={smallLabel}>Tools</span>
 
-          {result.warnings.map((w) => (
-            <p key={w} style={{ margin: 0, fontSize: 13, color: "#f5c96b" }}>
-              {w}
-            </p>
-          ))}
+        {TOOLS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className={tool === item.id ? "primary-button" : "secondary-button"}
+            style={smallButton}
+            onClick={() => chooseTool(item.id)}
+            disabled={!ready}
+          >
+            {item.label}
+          </button>
+        ))}
 
-          <div ref={mapRef} style={{ height: 480, borderRadius: 12, border: "1px solid var(--border)" }} />
+        <span style={divider} />
 
-          {result.attributes.numeric_summary.length > 0 && (
-            <div style={{ ...card, overflowX: "auto" }}>
-              <h4 style={{ margin: "0 0 10px", fontSize: 14 }}>Calculated attribute statistics</h4>
-              <table style={{ width: "100%", fontSize: 13, borderCollapse: "collapse" }}>
-                <thead>
-                  <tr style={{ textAlign: "left", opacity: 0.6 }}>
-                    <th>Column</th><th>Count</th><th>Mean</th><th>Min</th><th>Max</th><th>Std</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {result.attributes.numeric_summary.map((s) => (
-                    <tr key={s.column}>
-                      <td>{s.column}</td><td>{s.count}</td><td>{s.mean}</td>
-                      <td>{s.min}</td><td>{s.max}</td><td>{s.std ?? "—"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+        <button
+          type="button"
+          className="secondary-button"
+          style={smallButton}
+          onClick={finishMeasure}
+          disabled={!activeTool || activeTool.id === "coords" || pointCount === 0}
+        >
+          Finish
+        </button>
+
+        <button type="button" className="secondary-button" style={smallButton} onClick={undoPoint} disabled={pointCount === 0}>
+          Undo point
+        </button>
+
+        <button type="button" className="secondary-button" style={{ ...smallButton, ...dangerButton }} onClick={clearAll}>
+          Clear
+        </button>
+      </div>
+
+      {activeTool && <p style={hintText}>{activeTool.hint}</p>}
+
+      {!ION_TOKEN && (
+        <p style={hintText}>
+          Terrain is flat until a Cesium token is added (NEXT_PUBLIC_CESIUM_ION_TOKEN in .env.local). Heights and
+          sections show no relief until then.
+        </p>
+      )}
+
+      {error && (
+        <div className="inline-error" role="alert">
+          {error}
+        </div>
+      )}
+
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 280px", gap: 12, minWidth: 0 }}>
+        <div
+          ref={hostRef}
+          style={{ height: 560, borderRadius: 12, overflow: "hidden", border: "1px solid var(--border)", minWidth: 0 }}
+        />
+
+        <aside
+          style={{
+            border: "1px solid var(--border)",
+            borderRadius: 12,
+            padding: 12,
+            display: "grid",
+            gap: 10,
+            alignContent: "start",
+            maxHeight: 560,
+            overflowY: "auto",
+          }}
+        >
+          <span style={smallLabel}>Results</span>
+
+          {result ? (
+            <div style={card}>
+              <strong>{result.title}</strong>
+              {result.lines.map((line) => (
+                <span key={line}>{line}</span>
+              ))}
             </div>
+          ) : (
+            <p style={{ ...hintText, margin: 0 }}>Choose a tool above to measure or read the globe.</p>
           )}
 
-          {result.attributes.rows_preview.length > 0 && (
-            <div style={{ ...card, overflowX: "auto" }}>
-              <h4 style={{ margin: "0 0 10px", fontSize: 14 }}>
-                Attribute table ({result.attributes.row_count} rows)
-              </h4>
-              <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
-                <thead>
-                  <tr style={{ textAlign: "left", opacity: 0.6 }}>
-                    {result.attributes.columns.map((c) => <th key={c}>{c}</th>)}
-                  </tr>
-                </thead>
-                <tbody>
-                  {result.attributes.rows_preview.slice(0, 50).map((row, i) => (
-                    <tr key={i}>
-                      {result.attributes.columns.map((c) => <td key={c}>{row[c]}</td>)}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+          <span style={smallLabel}>Layers</span>
+
+          {layers.length === 0 ? (
+            <p style={{ ...hintText, margin: 0 }}>Attach a KML or KMZ file to add a layer to the map.</p>
+          ) : (
+            layers.map((layer) => (
+              <div key={layer.id} style={{ display: "grid", gap: 8, padding: 8, border: "1px solid var(--border)", borderRadius: 8 }}>
+                <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, minWidth: 0 }}>
+                  <input type="checkbox" checked={layer.visible} onChange={() => toggleLayer(layer)} />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{layer.name}</span>
+                </label>
+
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button className="secondary-button" style={smallButton} onClick={() => zoomTo(layer)}>
+                    Zoom
+                  </button>
+
+                  {onSendToChat && (
+                    <button className="secondary-button" style={smallButton} onClick={() => onSendToChat(layer.file)}>
+                      Send to AI
+                    </button>
+                  )}
+
+                  <button className="secondary-button" style={{ ...smallButton, ...dangerButton }} onClick={() => removeLayer(layer)}>
+                    Remove
+                  </button>
+                </div>
+              </div>
+            ))
           )}
-        </>
+        </aside>
+      </div>
+
+      {profile && (
+        <div style={{ ...card, gap: 8 }}>
+          <span style={smallLabel}>Elevation profile</span>
+          <ProfileChart profile={profile} />
+        </div>
       )}
     </div>
   );

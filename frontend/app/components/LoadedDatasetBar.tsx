@@ -1,9 +1,12 @@
 "use client";
 
-import { removeActiveDataset, useActiveDataset } from "../../lib/datasetStore";
+import { removeActiveDataset, useActiveDataset, type ActiveDataset } from "../../lib/datasetStore";
 
-/** Shows the dataset loaded for analytics or the chat, on every page, until it is removed. */
-export function LoadedDatasetBar() {
+/**
+ * Shows the dataset loaded for analytics or the chat, on every page, until it is removed.
+ * Clicking the name opens that file and sheet in the Data Explorer.
+ */
+export function LoadedDatasetBar({ onOpen }: { onOpen?: (dataset: ActiveDataset) => void }) {
   const dataset = useActiveDataset();
 
   if (!dataset) return null;
@@ -31,10 +34,27 @@ export function LoadedDatasetBar() {
     >
       <span style={{ color: "#39b9b2" }}>●</span>
 
-      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+      <button
+        type="button"
+        onClick={() => onOpen?.(dataset)}
+        title="Open in the Data Explorer"
+        style={{
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+          minWidth: 0,
+          background: "none",
+          border: "none",
+          color: "inherit",
+          cursor: onOpen ? "pointer" : "default",
+          padding: 0,
+          font: "inherit",
+          textAlign: "left",
+        }}
+      >
         Loaded: <strong>{dataset.fileName || "dataset"}</strong>
         {dataset.sheet ? ` · ${dataset.sheet}` : ""}
-      </span>
+      </button>
 
       <button
         type="button"
