@@ -44,8 +44,15 @@ export type ChartSpec = {
   frames?: number;
   theme?: "light" | "dark";
   trendline?: boolean;
-  colourscale?: string;
   camera?: Camera;
+  colourscale?: string;
+  contour_interval?: number;
+  contour_min?: number;
+  contour_max?: number;
+  contour_fill?: boolean;
+  contour_labels?: boolean;
+  major_every?: number;
+  point_label?: string;
   render_mode?: "points" | "surface";
   columns?: string[];
   row_start?: number;
@@ -68,6 +75,8 @@ export type ScientificRender = {
   png: string;
   points: number;
   mode: string;
+  renderer?: string;
+  note?: string;
 };
 
 export type Recommendation = { level: "info" | "warning"; text: string };

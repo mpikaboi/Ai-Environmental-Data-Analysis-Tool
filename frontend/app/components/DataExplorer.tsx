@@ -34,15 +34,20 @@ import { OperationsDialog, type ActionId } from "./OperationsDialog";
 import { FormulasRibbon } from "./FormulasRibbon";
 import { ScrollbarTheme } from "./ThemedScrollbar";
 import { renameColumn, removeColumn } from "../../lib/columnActions";
+import { deleteRows } from "../../lib/rowActions";
 import { describeOperation, type OperationStep } from "../../lib/operations";
 import { DistanceTables } from "./DistanceTables";
 import { saveExplorerAttachment } from "../../lib/explorerHandoff";
+import { setActiveDataset } from "../../lib/datasetStore";
 
 /**
  * Data Explorer: browse, clean, shape and derive from the real rows of a CSV or Excel file.
  * Everything here is calculated by Python, never by the AI. Cleaning steps, calculated
  * columns and the current view (search, sort, filters, page) are saved per file and sheet,
  * so the work is exactly as left even after signing out and back in.
+ *
+ * The explorer can be opened from the AI chat ("chat" mode, which loads the data into the chat)
+ * or from the Analytics side panel ("analytics" mode, which loads the file and sheet into analytics).
  */
 
 const PAGE_SIZES = [25, 50, 100, 250];
@@ -76,6 +81,11 @@ const EXPORT_FORMATS: { value: ExportFormat; label: string }[] = [
 
 type Tool = "none" | "clean" | "elevation" | "coordinates";
 
+/** Where the explorer was opened from, which decides what its load button does. */
+export type ExplorerMode = "chat" | "analytics";
+
+export type AnalyticsTarget = { fileId: string; fileName: string; sheet: string };
+
 function describeStep(step: TransformStep): string {
   switch (step.op) {
     case "drop_column": {
@@ -100,12 +110,28 @@ function describeStep(step: TransformStep): string {
       return `Change "${step.column}" to ${CAST_TYPES.find((item) => item.value === step.type)?.label ?? step.type}`;
     case "calculate_elevation":
       return `Calculate "${step.new_column ?? "Elevation"}" = ${step.collar_column} − ${step.water_column}`;
-    default:
+    default: {
+      const extra = step as unknown as { op: string; rows?: unknown[] };
+      if (extra.op === "drop_rows") return `Delete ${(extra.rows ?? []).length.toLocaleString()} row(s) from the view`;
       return describeOperation(step as OperationStep);
+    }
   }
 }
 
-export function DataExplorer({ startFileId, onBack }: { startFileId: string | null; onBack: () => void }) {
+export function DataExplorer({
+  startFileId,
+  startSheet,
+  onBack,
+  mode = "chat",
+  onLoadIntoAnalytics,
+}: {
+  startFileId: string | null;
+  startSheet?: string;
+  onBack: () => void;
+  mode?: ExplorerMode;
+  /** Analytics mode only: receives the file and sheet the user chose to load into analytics. */
+  onLoadIntoAnalytics?: (target: AnalyticsTarget) => void;
+}) {
   // Every stored CSV and Excel file, so the explorer is available at any time.
   const stored = useLoad(listFiles, true, 0);
   const files = (stored.data ?? []).filter((item) => isTableFile(item.name));
@@ -186,7 +212,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
       .then((result) => {
         if (!current) return;
         setSheetsList(result.sheets);
-        const first = result.sheets[0];
+        const first = result.sheets.find((sheet) => sheet.name === startSheet) ?? result.sheets[0];
         const view = (first?.view ?? {}) as Partial<TableQuery>;
         setSearchText(view.search ?? "");
         setQuery({
@@ -457,7 +483,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
     }
   }
 
-  // Hands the viewed rows and the distance tables to the chat, then returns to it.
+  // Chat mode: hands the viewed rows and the distance tables to the chat, then returns to it.
   async function backToChat() {
     if (!table || !query.sheet) {
       onBack();
@@ -475,6 +501,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
 
       const result = await buildChatAttachment(fileId, query, settings);
 
+            setActiveDataset({ fileId, fileName: file?.name ?? "", sheet: result.sheet });
       saveExplorerAttachment({
         fileName: file?.name ?? "",
         sheet: result.sheet,
@@ -489,6 +516,23 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
     }
   }
 
+  // Analytics mode: passes the chosen file and sheet to Analytics. Nothing is sent to the chat.
+  function loadIntoAnalytics() {
+    if (!fileId || !query.sheet) {
+      onBack();
+      return;
+    }
+
+    onLoadIntoAnalytics?.({ fileId, fileName: file?.name ?? "", sheet: query.sheet });
+    onBack();
+  }
+
+  // The one action that hands the data onward. Which one depends on where the explorer was opened.
+  function loadData() {
+    if (mode === "analytics") loadIntoAnalytics();
+    else backToChat();
+  }
+
   const operatorNeedsValue = OPERATORS.find((item) => item.value === draft.op)?.needsValue ?? true;
 
   return (
@@ -501,9 +545,16 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
           <p style={{ ...muted, marginTop: 4 }}>Browse, clean, shape and derive from the real rows of your file.</p>
         </div>
 
-        <button className="primary-button" onClick={backToChat} disabled={sending}>
-          {sending ? "Preparing…" : "← Back to chat"}
-        </button>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {mode === "analytics" && (
+            <button className="secondary-button" onClick={onBack} title="Minimize and return to Analytics">
+              Minimize
+            </button>
+          )}
+          <button className="primary-button" onClick={loadData} disabled={sending}>
+            {mode === "analytics" ? "Load into analytics" : sending ? "Preparing…" : "Load data into chat"}
+          </button>
+        </div>
       </div>
 
       {stored.loading && <small style={muted}>Loading your files…</small>}
@@ -827,7 +878,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
 
       {table && (
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                    <input
+          <input
             aria-label="Filter column"
             placeholder="Column name"
             autoComplete="off"
@@ -942,6 +993,10 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
             await renameColumn(fileId, query.sheet, column, to);
             afterOperation();
           }}
+          onDeleteRows={async (rows) => {
+            await deleteRows(fileId, query.sheet, rows);
+            afterOperation();
+          }}
           onDeleteColumn={async (column) => {
             await removeColumn(fileId, query.sheet, column);
             afterOperation();
@@ -952,9 +1007,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
               setError(messageOf(failure, "Could not export the table.")),
             )
           }
-          onSendToChat={() => {
-            backToChat();
-          }}
+          onSendToChat={loadData}
         />
       )}
 
@@ -968,7 +1021,7 @@ export function DataExplorer({ startFileId, onBack }: { startFileId: string | nu
           onClose={() => setAction(null)}
           onApplied={afterOperation}
           onExportView={exportNow}
-          onSendToChat={backToChat}
+          onSendToChat={loadData}
         />
       )}
 
@@ -1013,5 +1066,3 @@ const panelStyle = {
   borderRadius: 10,
   border: "1px solid var(--border)",
 };
-
-const toolButton = { padding: "5px 12px", fontSize: 12 };

@@ -1,9 +1,11 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useEffect, useState, type ComponentType, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { listFiles, type StoredFile } from "../../lib/db";
 import { isTableFile } from "../../lib/dataExplorer";
+import { setActiveDataset, useActiveDataset } from "../../lib/datasetStore";
+import { tidyLayout } from "../../lib/chartLayout";
 import {
   buildChart,
   fetchSchema,
@@ -20,6 +22,8 @@ import {
 import { inputStyle, messageOf, muted, useLoad } from "./viewKit";
 import { ColumnChecklist } from "./ColumnChecklist";
 import { VizAssistant } from "./VizAssistant";
+import { DatasetDrawer } from "./DatasetDrawer";
+import { ChartActions } from "./ChartActions";
 
 // The Plotly engine is loaded only when a chart is shown.
 const Plot = dynamic(
@@ -46,14 +50,13 @@ const CAMERAS: { value: Camera; label: string }[] = [
   { value: "side", label: "Side" },
 ];
 
-type Category = { id: string; label: string; icon: string; charts: ChartType[] | null; note?: string };
+type Category = { id: string; label: string; icon: string; charts: ChartType[] };
 
 const CATEGORIES: Category[] = [
   { id: "2d", label: "2D Charts", icon: "▦", charts: ALL_2D },
   { id: "3d", label: "3D Charts", icon: "◈", charts: ALL_3D },
   { id: "4d", label: "4D Models", icon: "◷", charts: ALL_4D },
   { id: "stats", label: "Statistics", icon: "∑", charts: ["histogram", "box"] },
-  { id: "sci", label: "Scientific", icon: "✦", charts: null, note: "Coming in Phase 5: interpolation, rasters and volumes." },
   { id: "custom", label: "Custom", icon: "⚙", charts: [...ALL_2D, ...ALL_3D, ...ALL_4D] },
 ];
 
@@ -149,6 +152,9 @@ const CHART_INFO: Record<ChartType, { label: string; help: string; needs: Needs 
   },
 };
 
+/** Charts that plot individual points, so their points can be named (for example by borehole ID). */
+const POINT_CHARTS = new Set<ChartType>(["scatter", "scatter3d", "contour", "surface", "animated_scatter", "animated_3d", "animated_surface"]);
+
 const AGGREGATES: Aggregate[] = ["mean", "median", "sum", "count", "min", "max"];
 const FILTER_OPERATORS = [
   { value: "=", label: "equals" },
@@ -173,7 +179,7 @@ function Step({ number, title, children }: { number: number; title: string; chil
   );
 }
 
-function tileStyle(active: boolean, disabled: boolean) {
+function tileStyle(active: boolean) {
   return {
     display: "grid",
     justifyItems: "center",
@@ -186,8 +192,7 @@ function tileStyle(active: boolean, disabled: boolean) {
     color: "inherit",
     font: "inherit",
     fontSize: 12,
-    cursor: disabled ? "not-allowed" : "pointer",
-    opacity: disabled ? 0.45 : 1,
+    cursor: "pointer",
   };
 }
 
@@ -220,26 +225,32 @@ function FieldSelect({
 }
 
 /**
- * The Analytics Studio. It loads the files attached to the chat, and every choice is made
- * explicitly. Nothing is drawn until Build chart is pressed.
+ * The Analytics Studio. It uses the shared dataset (the same one the Data Explorer works on),
+ * and every choice is made explicitly. Nothing is drawn until Build chart is pressed.
  */
 export function ChartStudio({
   chatFileIds,
   loadChatFiles,
   onAttachToChat,
+  onMaximize,
+  onSendToChat,
 }: {
   chatFileIds: string[];
   loadChatFiles: () => Promise<string[]>;
   onAttachToChat: (file: StoredFile) => void;
+  onMaximize: (fileId: string) => void;
+    onSendToChat: () => void;
 }) {
   const stored = useLoad(listFiles, true, 0);
   const datasets = (stored.data ?? []).filter((item) => isTableFile(item.name));
+  const shared = useActiveDataset();
 
   const [linkedIds, setLinkedIds] = useState<string[]>(chatFileIds);
   const [linking, setLinking] = useState(false);
   const [linkError, setLinkError] = useState("");
 
-  const [datasetId, setDatasetId] = useState("");
+  const [datasetId, setDatasetId] = useState(shared?.fileId ?? "");
+  const [sheet, setSheet] = useState(shared?.sheet ?? "");
   const [fields, setFields] = useState<SchemaField[]>([]);
   const [totalRows, setTotalRows] = useState(0);
   const [schemaError, setSchemaError] = useState("");
@@ -257,7 +268,15 @@ export function ChartStudio({
   const [trendline, setTrendline] = useState(false);
   const [legend, setLegend] = useState(true);
   const [colourscale, setColourscale] = useState("Viridis");
+  const [contourInterval, setContourInterval] = useState("");
+  const [showSamples, setShowSamples] = useState(true);
+  const [contourMin, setContourMin] = useState("");
+  const [contourMax, setContourMax] = useState("");
+  const [majorEvery, setMajorEvery] = useState("5");
+  const [contourFill, setContourFill] = useState(true);
+  const [contourLabels, setContourLabels] = useState(true);
   const [camera, setCamera] = useState<Camera>("isometric");
+  const [pointLabel, setPointLabel] = useState("");
   const [dark, setDark] = useState(false);
 
   const [busy, setBusy] = useState(false);
@@ -268,6 +287,11 @@ export function ChartStudio({
   const [rendering, setRendering] = useState(false);
   const [renderError, setRenderError] = useState("");
   const [rendered, setRendered] = useState<ScientificRender | null>(null);
+
+  // The side panel opened from "Load chat files": it opens on hover, and stays open when pinned.
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const pinnedRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
 
   const category = CATEGORIES.find((item) => item.id === categoryId) ?? CATEGORIES[0];
   const needs = CHART_INFO[chart].needs;
@@ -286,13 +310,50 @@ export function ChartStudio({
       .finally(() => setLinking(false));
   }
 
+  function clearTimer() {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }
+
+  /** Opens the panel after a short pause, so passing over the button does not flash it open. */
+  function hoverOpen() {
+    clearTimer();
+    timerRef.current = window.setTimeout(() => setDrawerOpen(true), 250);
+  }
+
+  /** Closes the panel shortly after the pointer leaves, unless it is pinned or the pointer is back in it. */
+  function hoverClose() {
+    clearTimer();
+    timerRef.current = window.setTimeout(() => {
+      if (!pinnedRef.current) setDrawerOpen(false);
+    }, 200);
+  }
+
+  /** A click pins the panel open and refreshes the files attached to this chat. */
+  function pinDrawer() {
+    clearTimer();
+    pinnedRef.current = true;
+    setDrawerOpen(true);
+    refreshLinks();
+  }
+
+  function closeDrawer() {
+    clearTimer();
+    pinnedRef.current = false;
+    setDrawerOpen(false);
+  }
+
+  useEffect(() => () => clearTimer(), []);
+
   // On opening: load the files attached to the chat (saving any that are not yet stored).
   useEffect(() => {
     refreshLinks();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Choose a dataset: a file attached to the chat first, otherwise the first table file.
+  // Choose a dataset: the shared one first, otherwise a file attached to the chat, otherwise the first table file.
   useEffect(() => {
     if (datasetId || datasets.length === 0) return;
 
@@ -301,7 +362,21 @@ export function ChartStudio({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [datasets.length, linkedIds.join("|")]);
 
-  // Read the columns and rows of the chosen dataset, and reset the choices made for the last one.
+  // The shared memory is the source of truth: a dataset or sheet loaded elsewhere is picked up here.
+  useEffect(() => {
+    if (!shared) return;
+    if (shared.fileId !== datasetId) setDatasetId(shared.fileId);
+    if (shared.sheet !== sheet) setSheet(shared.sheet);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shared?.fileId, shared?.sheet]);
+
+  // Changes made here are shared back, so the Data Explorer opens the same dataset.
+  useEffect(() => {
+    if (datasetId && selectedFile) setActiveDataset({ fileId: datasetId, fileName: selectedFile.name, sheet });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [datasetId, sheet, selectedFile?.name]);
+
+  // Read the columns and rows of the chosen dataset and sheet, and reset the choices made for the last one.
   useEffect(() => {
     if (!datasetId) return;
 
@@ -309,7 +384,7 @@ export function ChartStudio({
     setSchemaError("");
     setResult(null);
 
-    fetchSchema(datasetId)
+    fetchSchema(datasetId, sheet)
       .then((info) => {
         if (!current) return;
 
@@ -332,6 +407,7 @@ export function ChartStudio({
         setRowStart("");
         setRowEnd("");
         setFilters([]);
+        setPointLabel("");
       })
       .catch((failure) => {
         if (current) setSchemaError(messageOf(failure, "Could not read this dataset."));
@@ -340,13 +416,13 @@ export function ChartStudio({
     return () => {
       current = false;
     };
-  }, [datasetId]);
+  }, [datasetId, sheet]);
 
-  // A new dataset or chart clears the last scientific render.
+  // A new dataset, sheet or chart clears the last scientific render.
   useEffect(() => {
     setRendered(null);
     setRenderError("");
-  }, [datasetId, chart]);
+  }, [datasetId, sheet, chart]);
 
   // Follow the app's light or dark theme, including changes made while the page is open.
   useEffect(() => {
@@ -372,7 +448,7 @@ export function ChartStudio({
 
   /** Puts a suggested chart into the studio. Nothing is drawn until Build chart is pressed. */
   function applySuggestion(spec: ChartSpec) {
-    const owner = CATEGORIES.find((item) => item.charts?.includes(spec.chart)) ?? CATEGORIES[0];
+    const owner = CATEGORIES.find((item) => item.charts.includes(spec.chart)) ?? CATEGORIES[0];
 
     setCategoryId(owner.id);
     setChart(spec.chart);
@@ -391,8 +467,6 @@ export function ChartStudio({
   }
 
   function chooseCategory(next: Category) {
-    if (!next.charts) return;
-
     setCategoryId(next.id);
     setResult(null);
 
@@ -432,9 +506,20 @@ export function ChartStudio({
       bins: needs.bins && bins ? Number(bins) : undefined,
       frames: needs.frames && framesCount ? Number(framesCount) : undefined,
       trendline: needs.trendline ? trendline : undefined,
-      colourscale: needs.colourscale ? colourscale : undefined,
       camera: needs.camera ? camera : undefined,
-      columns: columns.length ? columns : undefined,
+      colourscale: needs.colourscale ? colourscale : undefined,
+      contour_interval: chart === "contour" && contourInterval ? Number(contourInterval) : undefined,
+      contour_min: chart === "contour" && contourMin ? Number(contourMin) : undefined,
+      contour_max: chart === "contour" && contourMax ? Number(contourMax) : undefined,
+      contour_fill: chart === "contour" ? contourFill : undefined,
+      contour_labels: chart === "contour" ? contourLabels : undefined,
+      major_every: chart === "contour" && majorEvery !== "" ? Number(majorEvery) : undefined,
+      point_label: POINT_CHARTS.has(chart) && pointLabel ? pointLabel : undefined,
+      columns: columns.length
+        ? POINT_CHARTS.has(chart) && pointLabel && !columns.includes(pointLabel)
+          ? [...columns, pointLabel]
+          : columns
+        : undefined,
       row_start: rowStart ? Number(rowStart) : undefined,
       row_end: rowEnd ? Number(rowEnd) : undefined,
       filters: filters
@@ -450,7 +535,7 @@ export function ChartStudio({
     setError("");
 
     try {
-      setResult(await buildChart(datasetId, "", currentSpec()));
+      setResult(await buildChart(datasetId, sheet, currentSpec()));
     } catch (failure) {
       setResult(null);
       setError(messageOf(failure, "The chart could not be built."));
@@ -466,7 +551,7 @@ export function ChartStudio({
     setRenderError("");
 
     try {
-      setRendered(await renderScientific(datasetId, "", { ...currentSpec(), render_mode: renderMode }));
+      setRendered(await renderScientific(datasetId, sheet, { ...currentSpec(), render_mode: renderMode }));
     } catch (failure) {
       setRendered(null);
       setRenderError(messageOf(failure, "The scientific render failed."));
@@ -481,17 +566,11 @@ export function ChartStudio({
     <section className="surface" style={{ padding: 22, display: "grid", gap: 16, minWidth: 0 }}>
       {/* HEADER AND DATASET */}
 
-      <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
-        <div>
-          <strong style={{ fontSize: 15 }}>GeoAnalysis / Analytics Studio</strong>
-          <small style={{ ...muted, display: "block", marginTop: 4 }}>
-            Choose the data and the chart yourself. Nothing is drawn until you press Build chart.
-          </small>
-        </div>
-
-        <span style={{ padding: "3px 10px", borderRadius: 12, border: "1px solid #39b9b2", color: "#39b9b2", fontSize: 11 }}>
-          Phase 3 · 2D, 3D and 4D
-        </span>
+      <div>
+        <strong style={{ fontSize: 15 }}>GeoAnalysis / Analytics Studio</strong>
+        <small style={{ ...muted, display: "block", marginTop: 4 }}>
+          Choose the data and the chart yourself. Nothing is drawn until you press Build chart.
+        </small>
       </div>
 
       <div style={{ display: "grid", gap: 10, padding: 14, borderRadius: 10, border: "1px solid var(--border)" }}>
@@ -501,7 +580,14 @@ export function ChartStudio({
           {stored.data && datasets.length === 0 ? (
             <small style={muted}>Upload a CSV or Excel file with + Add dataset first.</small>
           ) : (
-            <select value={datasetId} onChange={(event) => setDatasetId(event.target.value)} style={{ ...inputStyle, minWidth: 280 }}>
+            <select
+              value={datasetId}
+              onChange={(event) => {
+                setDatasetId(event.target.value);
+                setSheet("");
+              }}
+              style={{ ...inputStyle, minWidth: 280 }}
+            >
               {datasets.map((item) => (
                 <option key={item.id} value={item.id}>
                   {item.name}
@@ -514,10 +600,18 @@ export function ChartStudio({
           {selectedFile && (
             <small style={muted}>
               {totalRows.toLocaleString()} rows · {fields.length} columns
+              {sheet ? ` · sheet ${sheet}` : ""}
             </small>
           )}
 
-          <button type="button" className="secondary-button" onClick={refreshLinks} disabled={linking}>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={pinDrawer}
+            onMouseEnter={hoverOpen}
+            onMouseLeave={hoverClose}
+            disabled={linking}
+          >
             {linking ? "Loading chat files…" : "Load chat files"}
           </button>
 
@@ -546,13 +640,7 @@ export function ChartStudio({
       </div>
 
       {datasetId && fields.length > 0 && (
-        <VizAssistant
-          datasetId={datasetId}
-          sheet=""
-          result={result}
-          currentSpec={currentSpec}
-          onApply={applySuggestion}
-        />
+        <VizAssistant datasetId={datasetId} sheet={sheet} result={result} currentSpec={currentSpec} onApply={applySuggestion} />
       )}
 
       {fields.length > 0 && (
@@ -562,42 +650,31 @@ export function ChartStudio({
           <Step number={1} title="Select visualization">
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
               {CATEGORIES.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  title={item.note ?? item.label}
-                  disabled={!item.charts}
-                  onClick={() => chooseCategory(item)}
-                  style={tileStyle(item.id === categoryId, !item.charts)}
-                >
+                <button key={item.id} type="button" onClick={() => chooseCategory(item)} style={tileStyle(item.id === categoryId)}>
                   <span style={{ fontSize: 18 }}>{item.icon}</span>
                   {item.label}
-                  {!item.charts && <small style={{ color: "var(--muted)", fontSize: 10 }}>Later phase</small>}
                 </button>
               ))}
             </div>
 
-            {category.charts && (
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                {category.charts.map((type) => (
-                  <button
-                    key={type}
-                    type="button"
-                    onClick={() => {
-                      setChart(type);
-                      setResult(null);
-                    }}
-                    className={type === chart ? "primary-button" : "secondary-button"}
-                    style={{ padding: "6px 12px", fontSize: 12 }}
-                  >
-                    {CHART_INFO[type].label}
-                  </button>
-                ))}
-              </div>
-            )}
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {category.charts.map((type) => (
+                <button
+                  key={type}
+                  type="button"
+                  onClick={() => {
+                    setChart(type);
+                    setResult(null);
+                  }}
+                  className={type === chart ? "primary-button" : "secondary-button"}
+                  style={{ padding: "6px 12px", fontSize: 12 }}
+                >
+                  {CHART_INFO[type].label}
+                </button>
+              ))}
+            </div>
 
-            {category.note && <small style={muted}>{category.note}</small>}
-            {category.charts && <small style={muted}>{CHART_INFO[chart].help}</small>}
+            <small style={muted}>{CHART_INFO[chart].help}</small>
           </Step>
 
           {/* 2. ASSIGN DATASET VARIABLES */}
@@ -768,6 +845,52 @@ export function ChartStudio({
                 </label>
               )}
 
+              {chart === "contour" && (
+                <>
+                  <label style={{ display: "grid", gap: 6 }}>
+                    <span style={sectionLabel}>Interval between lines</span>
+                    <input type="number" min={0} step="any" value={contourInterval} placeholder="Auto"
+                      onChange={(event) => setContourInterval(event.target.value)} style={{ ...inputStyle, width: 120 }} />
+                  </label>
+                  <label style={{ display: "grid", gap: 6 }}>
+                    <span style={sectionLabel}>Minimum</span>
+                    <input type="number" step="any" value={contourMin} placeholder="Data minimum"
+                      onChange={(event) => setContourMin(event.target.value)} style={{ ...inputStyle, width: 130 }} />
+                  </label>
+                  <label style={{ display: "grid", gap: 6 }}>
+                    <span style={sectionLabel}>Maximum</span>
+                    <input type="number" step="any" value={contourMax} placeholder="Data maximum"
+                      onChange={(event) => setContourMax(event.target.value)} style={{ ...inputStyle, width: 130 }} />
+                  </label>
+                  <label style={{ display: "grid", gap: 6 }}>
+                    <span style={sectionLabel}>Major line every</span>
+                    <input type="number" min={0} max={50} value={majorEvery} placeholder="0 = off"
+                      onChange={(event) => setMajorEvery(event.target.value)} style={{ ...inputStyle, width: 110 }} />
+                  </label>
+                  <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+                    <input type="checkbox" checked={contourFill} onChange={(event) => setContourFill(event.target.checked)} />
+                    Fill between contours
+                  </label>
+                  <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+                    <input type="checkbox" checked={contourLabels} onChange={(event) => setContourLabels(event.target.checked)} />
+                    Label contours
+                  </label>
+                </>
+)}
+                            {chart === "contour" && (
+                <label style={{ display: "grid", gap: 6 }}>
+                  <span style={sectionLabel}>Contour interval (min 0.5, Z units)</span>
+                  <input
+                    type="number"
+                    min={0.5}
+                    step={0.5}
+                    value={contourInterval}
+                    placeholder="Automatic"
+                    onChange={(event) => setContourInterval(event.target.value)}
+                    style={{ ...inputStyle, width: 200 }}
+                  />
+                </label>
+              )}
               {needs.camera && (
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={sectionLabel}>Camera view</span>
@@ -794,6 +917,19 @@ export function ChartStudio({
                 </label>
               )}
 
+              {POINT_CHARTS.has(chart) && (
+                <label style={{ display: "grid", gap: 6 }}>
+                  <span style={sectionLabel}>Label points with</span>
+                  <select value={pointLabel} onChange={(event) => setPointLabel(event.target.value)} style={inputStyle}>
+                    <option value="">No labels</option>
+                    {fields.map((field) => (
+                      <option key={field.name} value={field.name}>
+                        {field.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               {needs.bins && (
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={sectionLabel}>Number of bins</span>
@@ -835,17 +971,38 @@ export function ChartStudio({
 
       {result && (
         <div style={{ display: "grid", gap: 12, minWidth: 0 }}>
-          {result.warnings.map((note, index) => (
-            <small key={index} style={{ color: "#d6a536" }}>
-              {note}
-            </small>
-          ))}
+          <ChartActions
+            result={result}
+            label={CHART_INFO[chart].label}
+            fileName={selectedFile?.name ?? ""}
+            sheet={sheet}
+            spec={currentSpec()}
+            onSendToChat={onSendToChat}
+          />
+
+                    <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8 }}>
+            <small style={muted}>{showSamples ? "Samples shown" : "Samples hidden"}</small>
+            <button
+              type="button"
+              onClick={() => setShowSamples((previous) => !previous)}
+              aria-pressed={showSamples}
+              title={showSamples ? "Hide sample points" : "Show sample points"}
+              aria-label={showSamples ? "Hide sample points" : "Show sample points"}
+              className="secondary-button"
+              style={{ width: 34, height: 30, display: "grid", placeItems: "center", padding: 0, fontSize: 16 }}
+            >
+              {showSamples ? "👁" : "🚫"}
+            </button>
+          </div>
 
           <div style={{ width: "100%", minWidth: 0 }}>
             <Plot
-              data={result.figure.data}
+              data={result.figure.data.map((trace) => {
+                const item = trace as { name?: string };
+                return item.name === "Samples" ? { ...item, visible: showSamples } : trace;
+              })}
               frames={result.figure.frames ?? []}
-              layout={{ ...result.figure.layout, autosize: true, showlegend: legend }}
+              layout={tidyLayout(result.figure.layout, legend)}
               config={{ responsive: true, displaylogo: false }}
               useResizeHandler
               style={{ width: "100%" }}
@@ -853,33 +1010,45 @@ export function ChartStudio({
           </div>
 
           {result.stats.length > 0 && (
-            <div style={{ overflow: "auto", maxHeight: 320, border: "1px solid var(--border)", borderRadius: 10 }}>
-              <table style={{ borderCollapse: "collapse", fontSize: 12, minWidth: "100%" }}>
-                <thead>
-                  <tr>
-                    {statColumns.map((column) => (
-                      <th
-                        key={column}
-                        style={{ padding: "6px 10px", textAlign: "left", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap", position: "sticky", top: 0, background: "var(--surface)" }}
-                      >
-                        {column}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {result.stats.map((row, index) => (
-                    <tr key={index}>
-                      {statColumns.map((column) => (
-                        <td key={column} style={{ padding: "6px 10px", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>
-                          {row[column] ?? ""}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                      <div style={{ width: "100%", minWidth: 0, position: "relative" }}>
+            <button
+              type="button"
+              onClick={() => setShowSamples((previous) => !previous)}
+              aria-pressed={showSamples}
+              title={showSamples ? "Hide sample points" : "Show sample points"}
+              aria-label={showSamples ? "Hide sample points" : "Show sample points"}
+              style={{
+                position: "absolute",
+                top: 8,
+                right: 8,
+                zIndex: 2,
+                width: 30,
+                height: 30,
+                display: "grid",
+                placeItems: "center",
+                borderRadius: 8,
+                border: "1px solid var(--border)",
+                background: "var(--surface)",
+                color: "inherit",
+                cursor: "pointer",
+                fontSize: 16,
+              }}
+            >
+              {showSamples ? "👁" : "🚫"}
+            </button>
+
+            <Plot
+              data={result.figure.data.map((trace) => {
+                const item = trace as { name?: string };
+                return item.name === "Samples" ? { ...item, visible: showSamples } : trace;
+              })}
+              frames={result.figure.frames ?? []}
+              layout={{ ...result.figure.layout, autosize: true, showlegend: legend }}
+              config={{ responsive: true, displaylogo: false }}
+              useResizeHandler
+              style={{ width: "100%" }}
+            />
+          </div>
           )}
         </div>
       )}
@@ -919,11 +1088,23 @@ export function ChartStudio({
                 style={{ maxWidth: "100%", borderRadius: 10, border: "1px solid var(--border)" }}
               />
               <small style={muted}>
-                {rendered.points.toLocaleString()} points · {rendered.mode}
+                {rendered.points.toLocaleString()} points · {rendered.mode} · drawn with {rendered.renderer ?? "pyvista"}
               </small>
+              {rendered.note && <small style={{ color: "#d6a536" }}>{rendered.note}</small>}
             </>
           )}
         </div>
+      )}
+
+      {/* DATA EXPLORER SIDE PANEL (hover over Load chat files, or click to pin) */}
+
+      {drawerOpen && datasetId && (
+        <DatasetDrawer
+          fileId={datasetId}
+          onClose={closeDrawer}
+          onHoverChange={(inside) => (inside ? clearTimer() : hoverClose())}
+          onMaximize={onMaximize}
+        />
       )}
     </section>
   );

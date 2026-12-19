@@ -666,7 +666,13 @@ def viz_chart(body: ChartRequest, user=Depends(get_current_user)):
     frame, name, _ = _cleaned_table(tables, body.sheet, body.file_id)
 
     try:
-        result = build_chart(frame, body.spec)
+        try:
+            from .point_labels import apply_point_labels
+        except ImportError:
+            from point_labels import apply_point_labels
+
+        plain_spec = {key: value for key, value in body.spec.items() if key != "point_label"}
+        result = apply_point_labels(frame, body.spec, build_chart(frame, plain_spec))
     except (ValueError, KeyError, TypeError) as error:
         raise HTTPException(status_code=422, detail=str(error))
 
@@ -768,3 +774,33 @@ def viz_interpret(body: InterpretRequest, user=Depends(get_current_user)):
         body.question,
     )
     return {"sheet": name, **explanation}
+
+
+# ------------------------------------------------------ chart sent to the chat
+
+try:
+    from .chart_export import chart_summary, chart_title
+except ImportError:
+    from chart_export import chart_summary, chart_title
+
+
+@router.post("/viz/export")
+def viz_export(body: ChartRequest, user=Depends(get_current_user)):
+    """The chart as plain text for the AI chat: variables, statistics, gridding check and values, all calculated by Python."""
+    tables, _ = _tables(body.file_id, user.id)
+    frame, name, _ = _cleaned_table(tables, body.sheet, body.file_id)
+
+    try:
+        built = build_chart(frame, body.spec)
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+    file_name = str(body.spec.get("file_name") or "dataset")
+
+    return {
+        "sheet": name,
+        "title": chart_title(body.spec, file_name),
+        "text": chart_summary(body.spec, built, file_name, name),
+        "rows_used": built.get("rows_used", 0),
+        "rows_total": built.get("rows_total", 0),
+    }

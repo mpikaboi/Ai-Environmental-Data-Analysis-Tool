@@ -5,13 +5,10 @@ import type { FormEvent } from "react";
 import {
   addTask,
   createProject,
-  deleteFile,
   deleteProject,
   deleteTask,
-  getFileUrl,
   getOverview,
   listAllTasks,
-  listFiles,
   listProjects,
   parseTasks,
   type ConversationSummary,
@@ -31,10 +28,7 @@ import {
 import { ReportsView } from "./ReportsView";
 import { ReportHierarchy } from "./ReportHierarchy";
 import { clearTask, reopenTask } from "../../lib/rollups";
-import { FileViewer } from "./FileViewer";
-import { FileActionsMenu } from "./FileActionsMenu";
-import { isTableFile } from "../../lib/dataExplorer";
-import { isSectionFile } from "../../lib/sections";
+import { MyFilesView } from "./MyFilesView";
 
 type Props = {
   page: string;
@@ -558,137 +552,6 @@ function ProjectsView({
   );
 }
 
-// ---------------------------------------------------------------- My Files
-
-function FilesView({
-  ready,
-  version,
-  onAddFiles,
-  onChanged,
-  onAttachToChat,
-  onOpenSections,
-  onOpenExplorer,
-}: {
-  ready: boolean;
-  version: number;
-  onAddFiles: () => void;
-  onChanged: () => void;
-  onAttachToChat: (file: StoredFile) => void;
-  onOpenSections: (file: StoredFile) => void;
-  onOpenExplorer: (file: StoredFile) => void;
-}) {
-  const { data, error, loading } = useLoad(listFiles, ready, version);
-  const [actionError, setActionError] = useState("");
-  const [viewing, setViewing] = useState<StoredFile | null>(null);
-
-  async function handleDownload(file: StoredFile) {
-    setActionError("");
-
-    try {
-      // The link is a short-lived signed URL that downloads the original file.
-      window.location.assign(await getFileUrl(file));
-    } catch (failure) {
-      setActionError(messageOf(failure, "Could not download the file."));
-    }
-  }
-
-  async function handleDelete(file: StoredFile) {
-    if (!window.confirm(`Delete "${file.name}"? This cannot be undone.`)) return;
-
-    setActionError("");
-
-    try {
-      await deleteFile(file);
-      onChanged();
-    } catch (failure) {
-      setActionError(messageOf(failure, "Could not delete the file."));
-    }
-  }
-
-  return (
-    <div style={{ display: "grid", gap: 20 }}>
-      <Heading
-        kicker="WORKSPACE"
-        title="My Files"
-        text="Your original datasets, kept exactly as uploaded."
-        action={
-          <button className="primary-button" onClick={onAddFiles}>
-            ＋ Add files
-          </button>
-        }
-      />
-
-      {(error || actionError) && (
-        <div className="inline-error" role="alert">
-          {actionError || error}
-        </div>
-      )}
-      {loading && <p style={muted}>Loading files…</p>}
-
-      {data && (
-        <div className="surface" style={{ padding: "6px 20px 14px" }}>
-          {data.length === 0 ? (
-            <Empty
-              title="No files yet"
-              text="Files you add are stored privately and listed here."
-              action={
-                <button className="secondary-button" onClick={onAddFiles}>
-                  ＋ Add files
-                </button>
-              }
-            />
-          ) : (
-            data.map((file) => (
-              <div className="dataset-row" key={file.id}>
-                <div className="file-type-icon">
-                  {file.file_type.replace(".", "").slice(0, 4).toUpperCase() || "FILE"}
-                </div>
-                <div className="dataset-info">
-                  <strong>{file.name}</strong>
-                  <small>
-                    {formatBytes(file.size_bytes)} · {file.project_name ?? "No project"} ·{" "}
-                    {formatDate(file.created_at)}
-                  </small>
-                </div>
-                <button className="secondary-button" onClick={() => setViewing(file)}>
-                  View
-                </button>
-                {isTableFile(file.name) && (
-                  <button className="secondary-button" onClick={() => onOpenExplorer(file)}>
-                    Explore data
-                  </button>
-                )}
-                {isSectionFile(file.name) && (
-                  <button className="secondary-button" onClick={() => onOpenSections(file)}>
-                    Sections
-                  </button>
-                )}
-                <FileActionsMenu
-                  file={file}
-                  onAddToChat={() => onAttachToChat(file)}
-                  onChanged={onChanged}
-                />
-                <button className="secondary-button" onClick={() => handleDownload(file)}>
-                  Download
-                </button>
-                <button
-                  className="secondary-button"
-                  style={dangerButton}
-                  onClick={() => handleDelete(file)}
-                >
-                  Delete
-                </button>
-              </div>
-            ))
-          )}
-        </div>
-      )}
-
-      {viewing && <FileViewer file={viewing} onClose={() => setViewing(null)} />}
-    </div>
-  );
-}
-
 // ------------------------------------------------------------------ Router
 
 export function WorkspaceView({
@@ -735,7 +598,7 @@ export function WorkspaceView({
 
   if (page === "My Files") {
     return (
-      <FilesView
+      <MyFilesView
         ready={ready}
         version={dataVersion}
         onAddFiles={onAddFiles}

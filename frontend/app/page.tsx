@@ -17,7 +17,6 @@ import { WorkspaceView } from "./components/WorkspaceViews";
 import { AnalyticsDashboard } from "./components/AnalyticsDashboard";
 import { GeoMapView } from "./components/GeoMapView";
 import { ModeToggle, type AssistantMode } from "./components/ModeToggle";
-import { EarthGlobe } from "./components/EarthGlobe";
 import { WelcomeScreen } from "./components/WelcomeScreen";
 import { OrganizationBilling } from "./components/OrganizationBilling";
 import { API_URL } from "../lib/config";
@@ -58,6 +57,9 @@ import {
 import { SectionsPage } from "./components/SectionsPage";
 import { DataExplorer } from "./components/DataExplorer";
 import { ChartStudio } from "./components/ChartStudio";
+import { LoadedDatasetBar } from "./components/LoadedDatasetBar";
+import { TypingText } from "./components/TypingText";
+import { setActiveDataset, type ActiveDataset } from "../lib/datasetStore";
 import { isTableFile } from "../lib/dataExplorer";
 import { isSectionFile } from "../lib/sections";
 import { takeExplorerAttachment, type ExplorerItem } from "../lib/explorerHandoff";
@@ -78,12 +80,6 @@ const navigation = [
   { name: "AI Geologist", label: "AI Analyst", icon: "✳", group: "INTELLIGENCE" },
   { name: "Examine uploaded data", label: "Examine your uploaded Data", icon: "☰", group: "INTELLIGENCE", examine: true },
   { name: "Reports", icon: "▧", group: "OUTPUTS" },
-];
-
-const suggestions = [
-  "Identify anomalous copper concentrations in my dataset.",
-  "Summarise the key geological patterns and data quality issues.",
-  "Compare the highest and lowest assay results.",
 ];
 
 function formatBytes(bytes: number) {
@@ -190,8 +186,16 @@ export default function Home() {
   const [sectionsFor, setSectionsFor] = useState<{ id: string; name: string } | null>(null);
   const [explorerFileId, setExplorerFileId] = useState<string | null>(null);
   const [explorerItems, setExplorerItems] = useState<ExplorerItem[]>([]);
+
+    // True when the Data Explorer page was opened by maximizing it from the Analytics panel.
+  const [explorerFromAnalytics, setExplorerFromAnalytics] = useState(false);
+  const [explorerStartSheet, setExplorerStartSheet] = useState<string | null>(null);
   const hasExplorerData = explorerItems.some((item) => item.on);
 
+    // The Data Explorer page remembers that it came from Analytics only while the user stays on it.
+  useEffect(() => {
+    if (activePage !== "Data Explorer") setExplorerFromAnalytics(false);
+  }, [activePage]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // The side menu opened by "Examine your uploaded Data" in the sidebar.
@@ -365,6 +369,53 @@ export default function Home() {
     setDataPanelOpen(true);
   }
   const threadRef = useRef<HTMLDivElement>(null);
+
+  // The welcome heading is aligned with the sidebar's "Reports" item, measured in the browser.
+  const welcomeHeadingRef = useRef<HTMLHeadingElement>(null);
+
+  useLayoutEffect(() => {
+    function alignWithReports() {
+      const heading = welcomeHeadingRef.current;
+      const sidebar = document.querySelector("aside");
+      const reports = Array.from(sidebar?.querySelectorAll<HTMLElement>(".geo-nav-item") ?? []).find((item) =>
+        item.textContent?.includes("Reports"),
+      );
+
+      if (!heading || !reports) return;
+
+      // Measure without any shift, then move the heading so both centres sit on one line.
+      heading.style.transform = "none";
+
+      const headingRect = heading.getBoundingClientRect();
+      const reportsRect = reports.getBoundingClientRect();
+      const shift =
+        reportsRect.top + reportsRect.height / 2 - (headingRect.top + headingRect.height / 2);
+
+      heading.style.transform = `translateY(${Math.round(shift)}px)`;
+
+      // The logo's visible tile is centred over the heading's visible text.
+      const logo = document.getElementById("welcome-logo");
+      if (logo) {
+        logo.style.transform = "none";
+
+        const range = document.createRange();
+        range.selectNodeContents(heading);
+        const textRect = range.getBoundingClientRect();
+
+        const core = logo.querySelector<HTMLElement>(".assistant-core") ?? logo;
+        const coreRect = core.getBoundingClientRect();
+
+        const dx = textRect.left + textRect.width / 2 - (coreRect.left + coreRect.width / 2);
+
+        logo.style.transform = `translate(${Math.round(dx)}px, ${Math.round(shift)}px)`;
+      }
+    }
+
+    alignWithReports();
+    window.addEventListener("resize", alignWithReports);
+
+    return () => window.removeEventListener("resize", alignWithReports);
+  }, [activePage, assistantMode, messages.length, chatLoading, isAnalyzing]);
 
   useEffect(() => {
     if (!dataPanelOpen) return;
@@ -585,7 +636,7 @@ export default function Home() {
     }));
 
     setExplorerItems((previous) => [...previous, ...added]);
-  }, [activePage]);
+    }, [activePage, assistantMode]);
 
   /** The switched-on Data Explorer tables, sent to the backend as a JSON list. */
   function explorerContextJson(): string {
@@ -1046,12 +1097,6 @@ export default function Home() {
     }
   }
 
-  function chooseSuggestion(value: string) {
-    setQuestion(value);
-    setActivePage("AI Geologist");
-    setAnalysisError("");
-  }
-
   /** Saves any chat files not yet stored, then returns the ids of all the chat's saved files. */
   async function savedIdsForChat(): Promise<string[]> {
     const pending = files.filter((file) => !savedFileIds.current.has(fileKey(file)));
@@ -1073,6 +1118,15 @@ export default function Home() {
   const loadedSections = attachedSavedFiles.flatMap((file) =>
     (sectionPick[file.id] ?? []).map((section) => ({ ...section, fileId: file.id, file: file.name }))
   );
+
+  /** Opens the file and sheet shown in the Loaded banner, in the Data Explorer, from Analytics. */
+  function openLoadedDataset(dataset: ActiveDataset) {
+    setExplorerFileId(dataset.fileId);
+    setExplorerStartSheet(dataset.sheet || null);
+    setExplorerFromAnalytics(true);
+    setAssistantMode("analytics");
+    setActivePage("Data Explorer");
+  }
 
   /** Opens the Data Explorer for a file. A file not yet saved to My Files is saved first. */
   async function openExplorer(file: File) {
@@ -1214,9 +1268,11 @@ export default function Home() {
     "OUTPUTS",
   ];
 
+
   return (
     <main className="geo-shell">
       <style>{popoverCss}</style>
+            <LoadedDatasetBar onOpen={openLoadedDataset} />
       <SliderTheme />
       <ScrollbarTheme />
       {/* SIDEBAR */}
@@ -1963,9 +2019,15 @@ export default function Home() {
             <>
               {activePage === "Data Explorer" ? (
                 <div style={{ gridColumn: "1 / -1", gridRow: 1, minWidth: 0 }}>
-                  <DataExplorer
+                                    <DataExplorer
                     startFileId={explorerFileId}
-                    onBack={() => setActivePage("AI Geologist")}
+                    startSheet={explorerStartSheet ?? undefined}
+                    mode={explorerFromAnalytics ? "analytics" : "chat"}
+                    onLoadIntoAnalytics={(target) => setActiveDataset(target)}
+                    onBack={() => {
+                      if (explorerFromAnalytics) setAssistantMode("analytics");
+                      setActivePage("AI Geologist");
+                    }}
                   />
                 </div>
               ) : activePage === "File Sections" ? (
@@ -1993,7 +2055,6 @@ export default function Home() {
                     gap: 24,
                   }}
                 >
-                  <EarthGlobe />
                   <GeoMapView />
                 </div>
               ) : (
@@ -2132,6 +2193,15 @@ export default function Home() {
                           }}
                         >
                           <ChartStudio
+                              onMaximize={(fileId) => {
+                              setExplorerFileId(fileId);
+                              setExplorerFromAnalytics(true);
+                              setActivePage("Data Explorer");
+                            }}
+                           onSendToChat={() => {
+                              setAssistantMode("chat");
+                              setActivePage("AI Geologist");
+                            }}
                             chatFileIds={files
                               .map((file) => savedFileIds.current.get(fileKey(file)))
                               .filter((id): id is string => Boolean(id))}
@@ -2161,6 +2231,9 @@ export default function Home() {
                             margin: "0 auto",
                             display: "grid",
                             gap: 18,
+                            height: "100%",
+                            alignContent: messages.length === 0 ? "end" : "start",
+                            paddingBottom: 12,
                           }}
                         >
                           {chatLoading && (
@@ -2180,27 +2253,32 @@ export default function Home() {
                             !isAnalyzing && (
                               <>
                                 <div
+                                  id="welcome-logo"
                                   className="assistant-visual"
                                   style={{
                                     flexBasis: 130,
                                     height: 130,
-                                    marginTop: 4,
+                                    marginTop: 0,
                                     marginBottom: 14,
                                   }}
                                 >
-                                  <div className="assistant-halo halo-one" />
-                                  <div className="assistant-halo halo-two" />
+                                  <img
+                                    className="geo-bot-image"
+                                    src="/geo-bot.png"
+                                    alt="GeoAnalysis chatbot"
+                                    style={{
+                                      height: 150,
+                                      width: "auto",
+                                      display: "block",
+                                      margin: "0 auto",
+                                      background: "none",
+                                      border: "none",
+                                      borderRadius: 0,
+                                      boxShadow: "none",
+                                      padding: 0,
+                                    }}
+                                  />
 
-                                  <div
-                                    className="assistant-core"
-                                    style={{ transform: "scale(1.1)" }}
-                                  >
-                                    G<span>✧</span>
-                                  </div>
-
-                                  <i className="orbit-dot dot-one" />
-                                  <i className="orbit-dot dot-two" />
-                                  <i className="orbit-dot dot-three" />
                                 </div>
 
                                 <div
@@ -2208,50 +2286,18 @@ export default function Home() {
                                   style={{ marginBottom: 6 }}
                                 >
                                   <h2
+                                    ref={welcomeHeadingRef}
                                     style={{
                                       fontSize:
                                         "clamp(26px, 2.6vw, 36px)",
                                       letterSpacing: "-0.04em",
                                     }}
                                   >
-                                    Environmental Data Analysis chatbot
+                                    <TypingText phrases={["Add Dataset", "Clean & Analyse", "Ask me questions"]} />
                                   </h2>
 
-                                  <p
-                                    style={{
-                                      maxWidth: 820,
-                                      fontSize: 15,
-                                      lineHeight: 1.75,
-                                    }}
-                                  >
-                                    To get started, press the [+ Add
-                                    Dataset] button to upload your
-                                    geological datasets and ask a
-                                    question about the data. The AI
-                                    Geologist will examine your files
-                                    and provide an analysis report with
-                                    findings, patterns, and interpretations.
-                                  </p>
                                 </div>
 
-                                <div
-                                  className="suggestion-area"
-                                  style={{ width: "100%" }}
-                                >
-                                  <span>TRY ASKING</span>
-
-                                  {suggestions.map((item) => (
-                                    <button
-                                      key={item}
-                                      onClick={() =>
-                                        chooseSuggestion(item)
-                                      }
-                                    >
-                                      {item}
-                                      <b>↗</b>
-                                    </button>
-                                  ))}
-                                </div>
                               </>
                             )}
 

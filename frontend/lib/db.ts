@@ -19,6 +19,7 @@ export type StoredFile = {
   storage_path: string;
   project_id: string | null;
   project_name: string | null;
+  folder_id?: string | null;
   created_at: string;
 };
 
@@ -46,6 +47,7 @@ type FileRow = {
   size_bytes: number;
   storage_path: string;
   project_id: string | null;
+  folder_id: string | null;
   created_at: string;
   projects: { name: string } | null;
 };
@@ -169,7 +171,7 @@ export async function listFiles(): Promise<StoredFile[]> {
   const { data, error } = await getSupabase()
     .from("files")
     .select(
-      "id,name,file_type,size_bytes,storage_path,project_id,created_at,projects(name)"
+      "id,name,file_type,size_bytes,storage_path,project_id,folder_id,created_at,projects(name)"
     )
     .order("created_at", { ascending: false });
 
@@ -183,6 +185,7 @@ export async function listFiles(): Promise<StoredFile[]> {
     storage_path: row.storage_path,
     project_id: row.project_id,
     project_name: row.projects?.name ?? null,
+    folder_id: row.folder_id,
     created_at: row.created_at,
   }));
 }
@@ -195,7 +198,8 @@ export async function listFiles(): Promise<StoredFile[]> {
 export async function storeFiles(
   files: File[],
   projectId: string | null,
-  onSaved: (key: string, fileId: string) => void
+  onSaved: (key: string, fileId: string) => void,
+  folderId: string | null = null
 ) {
   const supabase = getSupabase();
   const { data: sessionData } = await supabase.auth.getSession();
@@ -224,6 +228,7 @@ export async function storeFiles(
         size_bytes: file.size,
         storage_path: path,
         project_id: projectId,
+        folder_id: folderId,
       })
       .select("id")
       .single();
@@ -572,4 +577,77 @@ export async function assignConversationToProject(
 
     if (moved.error) fail(moved.error);
   }
+}
+
+// -------------------------------------------------------------------- folders
+
+export type FileFolder = {
+  id: string;
+  name: string;
+  created_at: string;
+};
+
+export async function listFolders(): Promise<FileFolder[]> {
+  const { data, error } = await getSupabase()
+    .from("file_folders")
+    .select("id,name,created_at")
+    .order("name", { ascending: true });
+
+  if (error) fail(error);
+
+  return (data ?? []) as FileFolder[];
+}
+
+export async function createFolder(name: string): Promise<string> {
+  const clean = name.trim().slice(0, 80);
+
+  if (!clean) throw new Error("Type a folder name first.");
+
+  const { data, error } = await getSupabase()
+    .from("file_folders")
+    .insert({ name: clean })
+    .select("id")
+    .single();
+
+  if (error || !data) {
+    if ((error as { code?: string } | null)?.code === "23505") {
+      throw new Error(`A folder called "${clean}" already exists.`);
+    }
+    fail(error ?? { message: "Could not create the folder." });
+  }
+
+  return data.id as string;
+}
+
+export async function renameFolder(id: string, name: string) {
+  const clean = name.trim().slice(0, 80);
+
+  if (!clean) throw new Error("The folder name cannot be empty.");
+
+  const { error } = await getSupabase().from("file_folders").update({ name: clean }).eq("id", id);
+
+  if (error) {
+    if ((error as { code?: string }).code === "23505") {
+      throw new Error(`A folder called "${clean}" already exists.`);
+    }
+    fail(error);
+  }
+}
+
+/** Deleting a folder keeps its files: they move back to Unfiled. */
+export async function deleteFolder(id: string) {
+  const { error } = await getSupabase().from("file_folders").delete().eq("id", id);
+  if (error) fail(error);
+}
+
+/** Moves files into a folder, or back to Unfiled when folderId is null. */
+export async function moveFilesToFolder(fileIds: string[], folderId: string | null) {
+  if (!fileIds.length) return;
+
+  const { error } = await getSupabase()
+    .from("files")
+    .update({ folder_id: folderId })
+    .in("id", fileIds);
+
+  if (error) fail(error);
 }

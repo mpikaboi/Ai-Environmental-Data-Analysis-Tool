@@ -449,7 +449,7 @@ BUILDERS = {
 }
 
 
-def build_chart(frame: pd.DataFrame, spec: dict) -> dict:
+def _build_chart_base(frame: pd.DataFrame, spec: dict) -> dict:
     if spec.get("chart") in {"animated_scatter", "animated_3d", "animated_surface"}:
         try:
             from .chart_builder4d import build_four_d
@@ -513,3 +513,142 @@ def build_chart(frame: pd.DataFrame, spec: dict) -> dict:
         "rows_used": len(frame),
         "rows_total": rows_total,
     }
+
+
+# ------------------------------------------------------------ point labels
+
+POINT_TRACE_TYPES = {"scatter", "scatter3d"}
+
+
+def _point_key(values) -> tuple:
+    return tuple(round(float(value), 6) for value in values)
+
+
+def _as_list(value) -> list:
+    """Plotly can store numbers as encoded binary ({'dtype', 'bdata'}); this turns either form into a list."""
+    if value is None:
+        return []
+
+    if isinstance(value, dict) and "bdata" in value:
+        import base64
+
+        array = np.frombuffer(base64.b64decode(value["bdata"]), dtype=value.get("dtype", "f8"))
+        return array.tolist()
+
+    return list(value)
+
+
+def _label_traces(figure: dict, lookup2: dict, lookup3: dict) -> None:
+    traces = list(figure.get("data", []))
+
+    for frame_item in figure.get("frames", []) or []:
+        traces.extend(frame_item.get("data", []))
+
+    for trace in traces:
+        if trace.get("type") not in POINT_TRACE_TYPES:
+            continue
+
+        xs = _as_list(trace.get("x"))
+        ys = _as_list(trace.get("y"))
+        zs = _as_list(trace.get("z"))
+
+        if not xs or not ys:
+            continue
+
+        three_d = trace.get("type") == "scatter3d" and len(zs) == len(xs)
+        texts = []
+
+        for index in range(len(xs)):
+            if three_d:
+                texts.append(lookup3.get(_point_key((xs[index], ys[index], zs[index])), ""))
+            else:
+                texts.append(lookup2.get(_point_key((xs[index], ys[index])), ""))
+
+        trace["text"] = texts
+        trace["mode"] = "markers+text"
+        trace["textposition"] = "top center"
+        trace["textfont"] = {"size": 9}
+
+
+def add_point_labels(frame: pd.DataFrame, spec: dict, built: dict, column: str) -> dict:
+    """
+    Names each point with the chosen column. The lookup reads the full table and matches points by
+    their coordinates, so the row selection cannot remove the labels.
+    """
+    if column not in frame.columns:
+        raise ValueError(f'"{column}" is not a column in this data.')
+
+    x_name = spec.get("x")
+    y_name = spec.get("y")
+    z_name = spec.get("z")
+
+    if not x_name or not y_name or x_name not in frame.columns or y_name not in frame.columns:
+        built.setdefault("warnings", []).append("Point labels need the X and Y axes to be set.")
+        return built
+
+    x_values = _numeric(frame, x_name).tolist()
+    y_values = _numeric(frame, y_name).tolist()
+    has_z = bool(z_name) and z_name in frame.columns
+    z_values = _numeric(frame, z_name).tolist() if has_z else None
+    names = frame[column].tolist()
+
+    collected2: dict = {}
+    collected3: dict = {}
+
+    for index, raw_name in enumerate(names):
+        label = "" if pd.isna(raw_name) else str(raw_name).strip()
+
+        if label in ("", "nan", "None"):
+            continue
+
+        x, y = x_values[index], y_values[index]
+
+        if pd.isna(x) or pd.isna(y):
+            continue
+
+        collected2.setdefault(_point_key((x, y)), []).append(label)
+
+        if has_z and not pd.isna(z_values[index]):
+            collected3.setdefault(_point_key((x, y, z_values[index])), []).append(label)
+
+    lookup2 = {key: ", ".join(dict.fromkeys(items)) for key, items in collected2.items()}
+    lookup3 = {key: ", ".join(dict.fromkeys(items)) for key, items in collected3.items()}
+
+    figure = built.get("figure", {})
+    _label_traces(figure, lookup2, lookup3)
+    built["figure"] = figure
+
+    labelled = sum(
+        1
+        for trace in figure.get("data", [])
+        for text in (trace.get("text") or [])
+        if str(text).strip()
+    )
+
+    if labelled == 0:
+        built.setdefault("warnings", []).append(
+            f'No points matched the label column "{column}". Its values were found, but none matched a point by coordinates.'
+        )
+    else:
+        built.setdefault("warnings", []).append(f"{labelled} points are labelled with {column}.")
+
+    return built
+
+
+def build_chart(frame: pd.DataFrame, spec: dict) -> dict:
+    """Builds the chart, then names its points with the chosen column, such as a borehole ID."""
+    built = _build_chart_base(frame, spec)
+    column = spec.get("point_label")
+
+    if column:
+        try:
+            built = add_point_labels(frame, spec, built, column)
+        except Exception as error:
+            import traceback
+            last = traceback.extract_tb(error.__traceback__)[-1]
+            built.setdefault("warnings", []).append(
+                f"Point labels could not be added ({type(error).__name__}: {error}) "
+                f"at line {last.lineno} in {last.name}"
+            )
+
+    return built
