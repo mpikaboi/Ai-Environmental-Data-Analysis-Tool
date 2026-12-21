@@ -63,8 +63,7 @@ import { setActiveDataset, type ActiveDataset } from "../lib/datasetStore";
 import { isTableFile } from "../lib/dataExplorer";
 import { isSectionFile } from "../lib/sections";
 import { takeExplorerAttachment, type ExplorerItem } from "../lib/explorerHandoff";
-
-
+import { listenForChartsForChat, type ChatHandoff } from "../lib/chartForChat";
 import type { VisualizationDataset } from "../lib/visualizations";
 
 type ChatMessage = {
@@ -507,7 +506,18 @@ export default function Home() {
     await getSupabase().auth.signOut();
     window.location.reload();
   }
+  // A chart sent from Analytics is attached to the chat as soon as it is sent, whichever page is open.
+  const addFilesRef = useRef<(newFiles: File[]) => void>(() => {});
+  addFilesRef.current = addFiles;
 
+  useEffect(() => {
+    return listenForChartsForChat((handoff: ChatHandoff) => {
+      addFilesRef.current([handoff.file]);
+      setQuestion(handoff.prompt);
+      setAssistantMode("chat");
+      setActivePage("AI Geologist");
+    });
+  }, []);
   function openFilePicker() {
     fileInputRef.current?.click();
   }
@@ -621,6 +631,7 @@ export default function Home() {
   }
 
   // Each Back to chat from the Data Explorer adds its prepared data to this chat.
+    // Each Back to chat from the Data Explorer adds its prepared data to this chat.
   useEffect(() => {
     if (activePage !== "AI Geologist") return;
 
@@ -1670,7 +1681,7 @@ export default function Home() {
                   className="hidden-file-input"
                   type="file"
                   multiple
-                  accept=".csv,.xlsx,.xls,.pdf,.docx,.doc,.txt,.json,.xml"
+                                    accept=".csv,.xlsx,.xls,.pdf,.docx,.doc,.txt,.json,.xml,.grd,.asc,.dat,.png,.svg"
                   onChange={handleFiles}
                 />
 

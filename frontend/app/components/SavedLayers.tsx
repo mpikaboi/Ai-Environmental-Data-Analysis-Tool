@@ -27,17 +27,17 @@ export function SavedLayers({
   figureFrames,
   figureLayout,
   chartType,
-  active,
-  onToggle,
+  savedVersion,
   onOpen,
+  onDeleted,
 }: {
   figureData: unknown[];
   figureFrames?: unknown[];
   figureLayout: Record<string, unknown>;
   chartType: string;
-  active: string[];
-  onToggle: (id: string) => void;
+  savedVersion: number;
   onOpen: (layer: LoadedLayer) => void;
+  onDeleted: (id: string) => void;
 }) {
   const [layers, setLayers] = useState<SavedLayer[]>([]);
   const [title, setTitle] = useState("");
@@ -49,13 +49,14 @@ export function SavedLayers({
   function refresh() {
     listLayers()
       .then(setLayers)
-      .catch((failure) => setError(messageOf(failure, "Could not load the saved layers.")));
+      .catch((failure) => setError(messageOf(failure, "Could not load the saved charts.")));
   }
 
+  // Reload on first show, and whenever a chart is saved from the modal.
   useEffect(() => {
     refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [savedVersion]);
 
   async function save() {
     setError("");
@@ -70,7 +71,7 @@ export function SavedLayers({
       setMessage(`Saved "${saved.title}".`);
       refresh();
     } catch (failure) {
-      setError(messageOf(failure, "The layer could not be saved."));
+      setError(messageOf(failure, "The chart could not be saved."));
     } finally {
       setBusy(false);
     }
@@ -91,10 +92,10 @@ export function SavedLayers({
 
     try {
       await deleteLayer(layer.id);
-      if (active.includes(layer.id)) onToggle(layer.id);
+      onDeleted(layer.id);
       refresh();
     } catch (failure) {
-      setError(messageOf(failure, "The layer could not be deleted."));
+      setError(messageOf(failure, "The chart could not be deleted."));
     }
   }
 
@@ -102,16 +103,13 @@ export function SavedLayers({
     try {
       await downloadLayer(layer.id, `${layer.title}.${layer.metadata.format}`);
     } catch (failure) {
-      setError(messageOf(failure, "Could not download this layer."));
+      setError(messageOf(failure, "Could not download this chart."));
     }
   }
 
   return (
     <div style={{ display: "grid", gap: 12, padding: 14, borderRadius: 10, border: "1px solid var(--border)" }}>
-      <div style={{ display: "flex", gap: 10, alignItems: "baseline", flexWrap: "wrap" }}>
-        <strong style={{ fontSize: 13 }}>Saved charts and layers</strong>
-        <small style={muted}>Drag a row onto an open chart, or press + Add to chart.</small>
-      </div>
+      <strong style={{ fontSize: 13 }}>Saved charts</strong>
 
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
         <input
@@ -144,62 +142,39 @@ export function SavedLayers({
         <small style={muted}>Nothing saved yet.</small>
       ) : (
         <div style={{ display: "grid", gap: 8 }}>
-          {layers.map((layer) => {
-            const on = active.includes(layer.id);
+          {layers.map((layer) => (
+            <div
+              key={layer.id}
+              style={{
+                display: "flex",
+                gap: 12,
+                alignItems: "center",
+                flexWrap: "wrap",
+                padding: "8px 10px",
+                border: "1px solid var(--border)",
+                borderRadius: 8,
+              }}
+            >
+              <span style={{ flex: 1, minWidth: 160, fontSize: 13 }}>{layer.title}</span>
 
-            return (
-              <div
-                key={layer.id}
-                draggable
-                onDragStart={(event) => {
-                  event.dataTransfer.setData("text/layer-id", layer.id);
-                  event.dataTransfer.effectAllowed = "copy";
-                }}
-                style={{
-                  display: "flex",
-                  gap: 12,
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  padding: "8px 10px",
-                  border: `1px solid ${on ? "#39b9b2" : "var(--border)"}`,
-                  borderRadius: 8,
-                  cursor: "grab",
-                }}
-              >
-                <span aria-hidden style={{ color: "var(--muted)", fontSize: 14 }}>
-                  ⠿
-                </span>
+              <small style={muted}>
+                {layer.metadata.kind} · .{layer.metadata.format}
+                {layer.metadata.count ? ` · ${layer.metadata.count.toLocaleString()}` : ""}
+              </small>
 
-                <span style={{ flex: 1, minWidth: 160, fontSize: 13 }}>{layer.title}</span>
-
-                <small style={muted}>
-                  {layer.metadata.kind} · .{layer.metadata.format}
-                  {layer.metadata.count ? ` · ${layer.metadata.count.toLocaleString()}` : ""}
-                </small>
-
-                <button
-                  type="button"
-                  className={on ? "primary-button" : "secondary-button"}
-                  onClick={() => onToggle(layer.id)}
-                  style={{ padding: "5px 10px", fontSize: 12 }}
-                >
-                  {on ? "✓ On chart" : "＋ Add to chart"}
+              {layer.metadata.kind === "figure" && (
+                <button type="button" className="secondary-button" onClick={() => open(layer)}>
+                  Open
                 </button>
-
-                {layer.metadata.kind === "figure" && (
-                  <button type="button" className="secondary-button" onClick={() => open(layer)}>
-                    Open
-                  </button>
-                )}
-                <button type="button" className="secondary-button" onClick={() => download(layer)}>
-                  Download
-                </button>
-                <button type="button" className="secondary-button" onClick={() => remove(layer)} aria-label={`Delete ${layer.title}`}>
-                  Delete
-                </button>
-              </div>
-            );
-          })}
+              )}
+              <button type="button" className="secondary-button" onClick={() => download(layer)}>
+                Download
+              </button>
+              <button type="button" className="secondary-button" onClick={() => remove(layer)} aria-label={`Delete ${layer.title}`}>
+                Delete
+              </button>
+            </div>
+          ))}
         </div>
       )}
     </div>

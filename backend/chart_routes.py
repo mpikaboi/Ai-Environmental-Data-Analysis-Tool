@@ -1,11 +1,11 @@
 """
-Saved chart layers. Each layer is a raw file (.grd, .asc, .dat, .csv or .json) stored in the
-private reports bucket under the owner's folder, and recorded in chart_layers.
+Saved chart layers and exports.
 
-Access rules:
-  - Every route only sees layers owned by the signed-in user.
-  - A layer that belongs to someone else returns "not found", so its existence is not revealed.
-  - Files are stored at <user_id>/charts/<layer_id>.<ext>, which matches the storage policies.
+  - POST /charts/save    stores a chart in the library (raw file + record)
+  - POST /charts/export  returns the raw file for download, without storing it
+  - Every other route only sees layers owned by the signed-in user.
+
+Files are stored at <user_id>/charts/<layer_id>.<ext> in the private reports bucket.
 """
 
 from __future__ import annotations
@@ -61,35 +61,8 @@ class SaveIn(BaseModel):
     figure: dict[str, Any] | None = None
 
 
-def _owned(layer_id: str, user_id: str) -> dict:
-    """The layer, but only if the signed-in user owns it. Otherwise 404, which reveals nothing."""
-    res = (
-        get_supabase_admin()
-        .table("chart_layers")
-        .select("*")
-        .eq("id", layer_id)
-        .eq("user_id", user_id)
-        .maybe_single()
-        .execute()
-    )
-
-    if res is None or not res.data:
-        raise HTTPException(status_code=404, detail="Saved layer not found.")
-
-    return res.data
-
-
-def _read_raw(row: dict) -> bytes:
-    return get_supabase_admin().storage.from_(row["storage_bucket"]).download(row["storage_path"])
-
-
-def _as_metadata(row: dict) -> dict:
-    return {"kind": row["kind"], "format": row["format"], "count": row["count"]}
-
-
-@router.post("/save")
-def save_layer(body: SaveIn, user=Depends(get_current_user)):
-    supabase = get_supabase_admin()
+def _build(body: SaveIn) -> tuple[bytes, str, str, int]:
+    """The raw file for a chart. Returns (bytes, kind, mime type, item count)."""
     fmt = body.format
 
     try:
@@ -117,9 +90,47 @@ def save_layer(body: SaveIn, user=Depends(get_current_user)):
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
-    layer_id = str(uuid.uuid4())
-    path = f"{user.id}/charts/{layer_id}.{fmt}"
     mime = {**GRID_FORMATS, **POINT_FORMATS, **FIGURE_FORMATS}[fmt]
+    return raw, kind, mime, count
+
+
+def _owned(layer_id: str, user_id: str) -> dict:
+    """The layer, but only if the signed-in user owns it. Otherwise 404, which reveals nothing."""
+    res = (
+        get_supabase_admin()
+        .table("chart_layers")
+        .select("*")
+        .eq("id", layer_id)
+        .eq("user_id", user_id)
+        .maybe_single()
+        .execute()
+    )
+
+    if res is None or not res.data:
+        raise HTTPException(status_code=404, detail="Saved layer not found.")
+
+    return res.data
+
+
+def _read_raw(row: dict) -> bytes:
+    return get_supabase_admin().storage.from_(row["storage_bucket"]).download(row["storage_path"])
+
+
+def _as_metadata(row: dict) -> dict:
+    return {"kind": row["kind"], "format": row["format"], "count": row["count"]}
+
+
+def _safe_name(title: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", title).strip("_") or "chart"
+
+
+@router.post("/save")
+def save_layer(body: SaveIn, user=Depends(get_current_user)):
+    supabase = get_supabase_admin()
+    raw, kind, mime, count = _build(body)
+
+    layer_id = str(uuid.uuid4())
+    path = f"{user.id}/charts/{layer_id}.{body.format}"
 
     try:
         supabase.storage.from_(BUCKET).upload(path, raw, {"content-type": mime, "upsert": "false"})
@@ -130,7 +141,7 @@ def save_layer(body: SaveIn, user=Depends(get_current_user)):
         "id": layer_id,
         "user_id": user.id,
         "kind": kind,
-        "format": fmt,
+        "format": body.format,
         "title": body.title.strip(),
         "storage_bucket": BUCKET,
         "storage_path": path,
@@ -146,6 +157,18 @@ def save_layer(body: SaveIn, user=Depends(get_current_user)):
 
     saved = result.data[0] if result.data else row
     return {"id": saved["id"], "title": saved["title"], "metadata": _as_metadata(saved)}
+
+
+@router.post("/export")
+def export_layer(body: SaveIn, user=Depends(get_current_user)):
+    """The chart as a downloadable file in the chosen format. Nothing is stored."""
+    raw, _, mime, _ = _build(body)
+
+    return Response(
+        content=raw,
+        media_type=mime,
+        headers={"Content-Disposition": f'attachment; filename="{_safe_name(body.title)}.{body.format}"'},
+    )
 
 
 @router.get("/assets")
@@ -192,12 +215,11 @@ def load_layer(layer_id: str, user=Depends(get_current_user)):
 @router.get("/assets/{layer_id}/raw")
 def download_layer(layer_id: str, user=Depends(get_current_user)):
     row = _owned(layer_id, user.id)
-    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", row["title"]).strip("_") or "layer"
 
     return Response(
         content=_read_raw(row),
         media_type=row["mime_type"],
-        headers={"Content-Disposition": f'attachment; filename="{safe}.{row["format"]}"'},
+        headers={"Content-Disposition": f'attachment; filename="{_safe_name(row["title"])}.{row["format"]}"'},
     )
 
 

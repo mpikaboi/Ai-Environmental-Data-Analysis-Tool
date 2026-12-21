@@ -333,3 +333,25 @@ export function figureExtent(data: unknown[]): { x: [number, number]; y: [number
     y: [y0 - padY, y1 + padY],
   };
 }
+/** Downloads the chart in the chosen format without storing it in the library. */
+export async function exportLayer(payload: SavePayload, filename: string) {
+  const response = await authFetch(`${API_URL}/charts/export`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(formatApiError(body?.detail, "The file could not be exported."));
+  }
+
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+
+  link.href = url;
+  link.download = filename;
+  link.click();
+
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
