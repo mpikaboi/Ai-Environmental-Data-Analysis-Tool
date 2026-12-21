@@ -12,28 +12,29 @@ export type SavedLayer = {
 
 export type PointItem = { x: number; y: number; z: number | null; label: string };
 
+export type FigureData = { data: unknown[]; layout: Record<string, unknown>; frames?: unknown[] };
+
 export type SavePayload = {
   title: string;
   format: LayerFormat;
   grid?: { xs: number[]; ys: number[]; z: (number | null)[][] };
   points?: PointItem[];
-  figure?: { data: unknown[]; layout: Record<string, unknown> };
+  figure?: FigureData;
 };
 
 export type LoadedLayer =
   | { id: string; title: string; kind: "grid"; xs: number[]; ys: number[]; z: (number | null)[][] }
   | { id: string; title: string; kind: "points"; points: PointItem[] }
-  | { id: string; title: string; kind: "figure"; figure: { data: unknown[]; layout: Record<string, unknown> } };
+  | { id: string; title: string; kind: "figure"; figure: FigureData };
 
 type Trace = {
   type?: string;
   name?: string;
-  mode?: string;
-  x?: unknown[];
-  y?: unknown[];
-  z?: (number | null)[][];
-  customdata?: unknown[];
-  text?: unknown[];
+  x?: unknown;
+  y?: unknown;
+  z?: unknown;
+  customdata?: unknown;
+  text?: unknown;
 };
 
 type EncodedArray = { dtype: string; bdata: string; shape?: string };
@@ -48,7 +49,7 @@ const READERS: Record<string, { size: number; read: (view: DataView, offset: num
   u1: { size: 1, read: (view, offset) => view.getUint8(offset) },
 };
 
-/** Turns Plotly's binary-encoded arrays back into plain lists. NaN becomes null. */
+/** Turns one of Plotly's binary-encoded arrays back into a plain list (or a grid). NaN becomes null. */
 function decodeArray(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(decodeArray);
 
@@ -79,6 +80,19 @@ function decodeArray(value: unknown): unknown {
     }
 
     return grid;
+  }
+
+  return value;
+}
+
+/** Decodes every binary array anywhere inside a value, including figure frames and layouts. */
+function decodeDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(decodeDeep);
+
+  if (value && typeof value === "object") {
+    if ("bdata" in value) return decodeArray(value);
+
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, decodeDeep(item)]));
   }
 
   return value;
@@ -133,21 +147,23 @@ export async function downloadLayer(id: string, fallbackName: string) {
   link.href = url;
   link.download = name;
   link.click();
-  URL.revokeObjectURL(url);
+
+  // Give the browser a moment to start the download before the link is released.
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** Decodes every trace so the saved data holds plain values, not Plotly's binary encoding. */
+/** Decodes the traces of a chart so the saved data holds plain values, not Plotly's binary encoding. */
 function decodeTraces(data: unknown[]): Trace[] {
   return data.map((item) => {
     const trace = item as Record<string, unknown>;
 
     return {
       ...trace,
-      x: decodeArray(trace.x) as unknown[] | undefined,
-      y: decodeArray(trace.y) as unknown[] | undefined,
-      z: decodeArray(trace.z) as (number | null)[][] | undefined,
-      customdata: decodeArray(trace.customdata) as unknown[] | undefined,
-      text: trace.text as unknown[] | undefined,
+      x: decodeArray(trace.x),
+      y: decodeArray(trace.y),
+      z: decodeArray(trace.z),
+      customdata: decodeArray(trace.customdata),
+      text: trace.text,
     } as Trace;
   });
 }
@@ -156,32 +172,40 @@ function decodeTraces(data: unknown[]): Trace[] {
  * Builds the save payload from the chart on screen.
  *  - Grid formats need a contour or surface chart.
  *  - Point formats take the points of any scatter-type trace. Blank Z stays blank.
- *    Labels (such as borehole IDs) are kept.
- *  - JSON saves the whole chart, so any chart type can be reopened exactly as drawn.
+ *    Labels (such as borehole IDs) are kept. 3D scatter points keep their Z.
+ *  - JSON saves the whole chart, including its animation frames, so it reopens exactly as drawn.
  */
 export function payloadFromFigure(
   data: unknown[],
   layout: Record<string, unknown>,
   title: string,
   format: LayerFormat,
+  frames?: unknown[],
 ): SavePayload {
   if (format === "json") {
-    return { title, format, figure: { data: decodeTraces(data), layout } };
+    const figure = decodeDeep({ data, layout, frames: frames ?? [] }) as FigureData;
+    return { title, format, figure };
   }
 
   const traces = decodeTraces(data);
 
   if (format === "grd" || format === "asc") {
-    const surface = traces.find((trace) => (trace.type === "contour" || trace.type === "surface") && Array.isArray(trace.z));
+    const surface = traces.find(
+      (trace) => (trace.type === "contour" || trace.type === "surface") && Array.isArray(trace.z),
+    );
 
-    if (!surface?.x || !surface.y || !surface.z) {
+    if (!surface || !Array.isArray(surface.x) || !Array.isArray(surface.y) || !Array.isArray(surface.z)) {
       throw new Error("Grid formats need a contour or surface chart. Save this chart as JSON or points instead.");
     }
 
     return {
       title,
       format,
-      grid: { xs: surface.x as number[], ys: surface.y as number[], z: surface.z },
+      grid: {
+        xs: surface.x as number[],
+        ys: surface.y as number[],
+        z: surface.z as (number | null)[][],
+      },
     };
   }
 
@@ -190,13 +214,13 @@ export function payloadFromFigure(
       (trace.type === "scatter" || trace.type === "scatter3d") &&
       Array.isArray(trace.x) &&
       Array.isArray(trace.y) &&
-      trace.x.length > 0 &&
+      (trace.x as unknown[]).length > 0 &&
       !trace.name?.toLowerCase().includes("major"),
   );
 
   if (pointTraces.length === 0) {
     const summary = traces
-      .map((trace) => `${trace.type ?? "?"} "${trace.name ?? ""}" (${trace.x?.length ?? 0} points)`)
+      .map((trace) => `${trace.type ?? "?"} "${trace.name ?? ""}" (${Array.isArray(trace.x) ? trace.x.length : 0} points)`)
       .join("; ");
     throw new Error(`No points were found in this chart. It contains: ${summary}`);
   }
@@ -204,7 +228,9 @@ export function payloadFromFigure(
   const points: PointItem[] = pointTraces.flatMap((trace) => {
     const xs = trace.x as number[];
     const ys = trace.y as number[];
-    const values = (trace.customdata ?? []) as unknown[];
+
+    // A 3D scatter keeps its height in z; a 2D scatter used for samples keeps it in customdata.
+    const values = ((trace.type === "scatter3d" ? trace.z : trace.customdata) ?? []) as unknown[];
     const labels = (trace.text ?? []) as unknown[];
 
     return xs.map((x, index) => {
@@ -262,4 +288,48 @@ export function overlayTraces(layer: LoadedLayer, dark: boolean): unknown[] {
       marker: { size: 7, symbol: "circle-open", color: colour, line: { width: 1.5, color: colour } },
     },
   ];
+}
+/**
+ * The X and Y range of a chart's data, with a 2% margin, so layers share the same axes.
+ * Returns null when the chart has no numeric X or Y values.
+ */
+export function figureExtent(data: unknown[]): { x: [number, number]; y: [number, number] } | null {
+  let x0 = Infinity;
+  let x1 = -Infinity;
+  let y0 = Infinity;
+  let y1 = -Infinity;
+
+  for (const item of data) {
+    const trace = item as Record<string, unknown>;
+    const xs = decodeArray(trace.x);
+    const ys = decodeArray(trace.y);
+
+    if (Array.isArray(xs)) {
+      for (const value of xs) {
+        if (typeof value === "number" && Number.isFinite(value)) {
+          x0 = Math.min(x0, value);
+          x1 = Math.max(x1, value);
+        }
+      }
+    }
+
+    if (Array.isArray(ys)) {
+      for (const value of ys) {
+        if (typeof value === "number" && Number.isFinite(value)) {
+          y0 = Math.min(y0, value);
+          y1 = Math.max(y1, value);
+        }
+      }
+    }
+  }
+
+  if (!Number.isFinite(x0) || !Number.isFinite(y0)) return null;
+
+  const padX = (x1 - x0) * 0.02 || 1;
+  const padY = (y1 - y0) * 0.02 || 1;
+
+  return {
+    x: [x0 - padX, x1 + padX],
+    y: [y0 - padY, y1 + padY],
+  };
 }

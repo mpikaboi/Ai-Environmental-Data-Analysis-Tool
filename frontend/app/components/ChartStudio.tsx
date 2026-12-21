@@ -7,7 +7,9 @@ import { isTableFile } from "../../lib/dataExplorer";
 import { setActiveDataset, useActiveDataset } from "../../lib/datasetStore";
 import { tidyLayout } from "../../lib/chartLayout";
 import { SavedLayers } from "./SavedLayers";
-import type { LoadedLayer } from "../../lib/chartStore";
+import { figureExtent, type LoadedLayer } from "../../lib/chartStore";
+import { useLayerTraces } from "../../lib/useLayerTraces";
+import { OpenedChartModal } from "./OpenedChartModal";
 import {
   buildChart,
   fetchSchema,
@@ -170,6 +172,19 @@ const FILTER_OPERATORS = [
 
 const sectionLabel = { fontSize: 11, color: "var(--muted)", letterSpacing: "0.06em", textTransform: "uppercase" as const };
 
+/** Point markers: the samples, and any points from a layer. The eye button shows or hides these. */
+function isSampleTrace(trace: unknown): boolean {
+  const item = trace as { type?: string; mode?: string; name?: string };
+
+  return (
+    item.type === "scatter" &&
+    typeof item.mode === "string" &&
+    item.mode.includes("markers") &&
+    !item.mode.includes("lines") &&
+    !(item.name ?? "").toLowerCase().includes("major")
+  );
+}
+
 function Step({ number, title, children }: { number: number; title: string; children: ReactNode }) {
   return (
     <div style={{ display: "grid", gap: 12, paddingTop: 16, borderTop: "1px solid var(--border)" }}>
@@ -272,7 +287,6 @@ export function ChartStudio({
   const [colourscale, setColourscale] = useState("Viridis");
   const [contourInterval, setContourInterval] = useState("");
   const [showSamples, setShowSamples] = useState(true);
-  const [layerTraces, setLayerTraces] = useState<unknown[]>([]);
   const [openedChart, setOpenedChart] = useState<LoadedLayer | null>(null);
   const [contourMin, setContourMin] = useState("");
   const [contourMax, setContourMax] = useState("");
@@ -282,6 +296,10 @@ export function ChartStudio({
   const [camera, setCamera] = useState<Camera>("isometric");
   const [pointLabel, setPointLabel] = useState("");
   const [dark, setDark] = useState(false);
+  const [activeLayerIds, setActiveLayerIds] = useState<string[]>([]);
+  const layers = useLayerTraces(activeLayerIds, dark);
+  const layerTraces = layers.traces;
+    const openedRef = useRef<HTMLElement>(null);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -477,6 +495,16 @@ export function ChartStudio({
     if (!next.charts.includes(chart)) setChart(next.charts[0]);
   }
 
+  function addLayer(id: string) {
+    setActiveLayerIds((previous) => (previous.includes(id) ? previous : [...previous, id]));
+  }
+
+  function toggleLayer(id: string) {
+    setActiveLayerIds((previous) =>
+      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
+    );
+  }
+
   /** The columns offered for each role, by what the chart needs. */
   function optionsFor(role: "x" | "y" | "z" | "colour" | "size" | "time"): SchemaField[] {
     if (role === "time") return fields.filter((field) => field.kind === "datetime" || field.kind === "numeric");
@@ -577,7 +605,6 @@ export function ChartStudio({
           Choose the data and the chart yourself. Nothing is drawn until you press Build chart.
         </small>
       </div>
-
       <div style={{ display: "grid", gap: 10, padding: 14, borderRadius: 10, border: "1px solid var(--border)" }}>
         <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
           <span style={sectionLabel}>Loaded dataset</span>
@@ -961,7 +988,17 @@ export function ChartStudio({
                  {result && (() => {
         const shownFigure: { data: unknown[]; layout: Record<string, unknown>; frames?: unknown[] } =
           openedChart?.kind === "figure" ? openedChart.figure : result.figure;
-
+                const allTraces = [...shownFigure.data, ...layerTraces];
+        const baseLayout = tidyLayout(shownFigure.layout, legend, dark);
+        const extent =
+          layerTraces.length > 0 && !("scene" in shownFigure.layout) ? figureExtent(shownFigure.data) : null;
+        const layout = extent
+          ? {
+              ...baseLayout,
+              xaxis: { ...(baseLayout.xaxis as object), range: extent.x, autorange: false },
+              yaxis: { ...(baseLayout.yaxis as object), range: extent.y, autorange: false },
+            }
+          : baseLayout;
         return (
           <div style={{ display: "grid", gap: 12, minWidth: 0 }}>
             <ChartActions
@@ -978,15 +1015,18 @@ export function ChartStudio({
                 {note}
               </small>
             ))}
-
-            {openedChart?.kind === "figure" && (
-              <div style={{ display: "flex", gap: 10, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}>
-                <small style={muted}>Showing saved chart: {openedChart.title}</small>
-                <button type="button" className="secondary-button" onClick={() => setOpenedChart(null)}>
-                  Back to built chart
-                </button>
-              </div>
-            )}
+        {openedChart?.kind === "figure" && (
+        <OpenedChartModal
+          layer={openedChart}
+          layerTraces={layerTraces}
+          loadedLayers={layers.loaded}
+          legend={legend}
+          dark={dark}
+          onClose={() => setOpenedChart(null)}
+          onAddLayer={addLayer}
+          onRemoveLayer={toggleLayer}
+        />
+      )}
 
             <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, marginBottom: 4 }}>
               <small style={muted}>{showSamples ? "Samples shown" : "Samples hidden"}</small>
@@ -1005,32 +1045,15 @@ export function ChartStudio({
 
             <div style={{ width: "100%", minWidth: 0 }}>
               <Plot
-                key={openedChart?.id ?? "built"}
-                data={[
-                  ...shownFigure.data.map((trace) => {
-                    const item = trace as { name?: string };
-                    return item.name === "Samples" ? { ...item, visible: showSamples } : trace;
-                  }),
-                  ...layerTraces,
-                ]}
+               key={openedChart?.id ?? "built"}
+                data={allTraces.map((trace) => (isSampleTrace(trace) ? { ...(trace as object), visible: showSamples } : trace))}
                 frames={shownFigure.frames ?? []}
-                layout={tidyLayout(shownFigure.layout, legend, dark)}
+                layout={layout}
                 config={{ responsive: true, displaylogo: false, displayModeBar: true, modeBarButtonsToRemove: ["lasso2d", "select2d"] }}
                 useResizeHandler
                 style={{ width: "100%" }}
               />
             </div>
-
-            <SavedLayers
-              figureData={result.figure.data}
-              figureLayout={result.figure.layout}
-              chartType={chart}
-              dark={dark}
-              onOverlay={setLayerTraces}
-              onOpen={(layer) => {
-                if (layer.kind === "figure") setOpenedChart(layer);
-              }}
-            />
 
             {result.stats.length > 0 && (
               <div style={{ overflow: "auto", maxHeight: 320, border: "1px solid var(--border)", borderRadius: 10 }}>
@@ -1109,7 +1132,27 @@ export function ChartStudio({
           )}
         </div>
       )}
+      {/* SAVED CHARTS (always visible, whatever chart is on screen) */}
 
+            <SavedLayers
+        figureData={result?.figure.data ?? []}
+        figureLayout={result?.figure.layout ?? {}}
+        figureFrames={result?.figure.frames}
+        chartType={chart}
+        active={activeLayerIds}
+        onToggle={toggleLayer}
+               onOpen={(layer) => {
+          if (layer.kind !== "figure") return;
+
+          setOpenedChart(layer);
+
+          // Wait for the panel to render, then bring it into view.
+          window.setTimeout(() => {
+            openedRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }, 50);
+          console.log("open", layer.kind, layer.title);
+        }}
+      />
       {/* DATA EXPLORER SIDE PANEL (hover over Load chat files, or click to pin) */}
 
       {drawerOpen && datasetId && (
@@ -1122,4 +1165,5 @@ export function ChartStudio({
       )}
     </section>
   );
+  
 }
