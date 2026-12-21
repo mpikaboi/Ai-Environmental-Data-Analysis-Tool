@@ -2064,7 +2064,7 @@ export default function Home() {
                   <div
                     className="geo-layout"
                     style={{
-                      gridColumn: 1,
+                      gridColumn:  "1 / -1",
                       gridRow: 1,
                       minWidth: 0,
                       display: "flex",

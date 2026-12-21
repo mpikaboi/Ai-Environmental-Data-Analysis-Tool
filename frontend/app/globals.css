@@ -929,3 +929,26 @@ html[data-theme="light"] .report-narrative { border-left-color: rgba(190,140,50,
 
 html[data-theme="light"] .diff-add { color: #0b6f66; background: rgba(60,190,170,.14); }
 html[data-theme="light"] .diff-del { color: #b42323; background: rgba(220,80,80,.09); }
+
+/* Analytics view: use the full width of the workspace */
+.main-work-grid.assistant-workspace {
+  display: flex;
+  flex-direction: column;
+  grid-template-columns: none;
+  width: 100%;
+}
+
+.main-work-grid.assistant-workspace > * {
+  width: 100%;
+  max-width: none;
+  flex: 1 1 auto;
+}
+
+.assistant-main-surface {
+  width: 100%;
+  max-width: none;
+}
+
+.assistant-main-surface .assistant-response-scroll {
+  width: 100%;
+}

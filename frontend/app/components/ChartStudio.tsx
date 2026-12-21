@@ -6,6 +6,8 @@ import { listFiles, type StoredFile } from "../../lib/db";
 import { isTableFile } from "../../lib/dataExplorer";
 import { setActiveDataset, useActiveDataset } from "../../lib/datasetStore";
 import { tidyLayout } from "../../lib/chartLayout";
+import { SavedLayers } from "./SavedLayers";
+import type { LoadedLayer } from "../../lib/chartStore";
 import {
   buildChart,
   fetchSchema,
@@ -42,7 +44,7 @@ const ALL_3D: ChartType[] = ["scatter3d", "surface", "mesh"];
 const ALL_4D: ChartType[] = ["animated_scatter", "animated_3d", "animated_surface"];
 const NUMERIC_X: ChartType[] = ["histogram", "scatter", "scatter3d", "surface", "mesh", "contour", "animated_scatter", "animated_3d", "animated_surface"];
 
-const COLOUR_SCALES = ["Viridis", "Plasma", "Cividis", "Inferno", "Magma", "Turbo", "RdBu", "Earth", "Blues", "Greens", "Jet", "Hot"];
+const COLOUR_SCALES = ["Viridis", "Plasma", "Cividis", "Inferno", "Magma", "Turbo", "RdBu", "Earth", "Blues", "Greens", "Jet", "Hot", "Grayscale"];
 const CAMERAS: { value: Camera; label: string }[] = [
   { value: "isometric", label: "Isometric" },
   { value: "top", label: "Top" },
@@ -270,10 +272,12 @@ export function ChartStudio({
   const [colourscale, setColourscale] = useState("Viridis");
   const [contourInterval, setContourInterval] = useState("");
   const [showSamples, setShowSamples] = useState(true);
+  const [layerTraces, setLayerTraces] = useState<unknown[]>([]);
+  const [openedChart, setOpenedChart] = useState<LoadedLayer | null>(null);
   const [contourMin, setContourMin] = useState("");
   const [contourMax, setContourMax] = useState("");
   const [majorEvery, setMajorEvery] = useState("5");
-  const [contourFill, setContourFill] = useState(true);
+  const [contourFill, setContourFill] = useState(false);
   const [contourLabels, setContourLabels] = useState(true);
   const [camera, setCamera] = useState<Camera>("isometric");
   const [pointLabel, setPointLabel] = useState("");
@@ -529,6 +533,7 @@ export function ChartStudio({
   }
 
   async function build() {
+    setOpenedChart(null);
     if (!datasetId) return;
 
     setBusy(true);
@@ -953,106 +958,115 @@ export function ChartStudio({
             <button className="primary-button" type="button" onClick={build} disabled={busy || !datasetId}>
               {busy ? "Building…" : "Build chart"}
             </button>
-            {result && (
-              <small style={muted}>
-                Used {(result.rows_used ?? 0).toLocaleString()} of {(result.rows_total ?? 0).toLocaleString()} rows
-                {result.frames ? ` · ${result.frames} time steps` : ""}
+                 {result && (() => {
+        const shownFigure: { data: unknown[]; layout: Record<string, unknown>; frames?: unknown[] } =
+          openedChart?.kind === "figure" ? openedChart.figure : result.figure;
+
+        return (
+          <div style={{ display: "grid", gap: 12, minWidth: 0 }}>
+            <ChartActions
+              result={result}
+              label={CHART_INFO[chart].label}
+              fileName={selectedFile?.name ?? ""}
+              sheet={sheet}
+              spec={currentSpec()}
+              onSendToChat={onSendToChat}
+            />
+
+            {result.warnings.map((note, index) => (
+              <small key={index} style={{ color: "#d6a536" }}>
+                {note}
               </small>
+            ))}
+
+            {openedChart?.kind === "figure" && (
+              <div style={{ display: "flex", gap: 10, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}>
+                <small style={muted}>Showing saved chart: {openedChart.title}</small>
+                <button type="button" className="secondary-button" onClick={() => setOpenedChart(null)}>
+                  Back to built chart
+                </button>
+              </div>
             )}
+
+            <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, marginBottom: 4 }}>
+              <small style={muted}>{showSamples ? "Samples shown" : "Samples hidden"}</small>
+              <button
+                type="button"
+                onClick={() => setShowSamples((previous) => !previous)}
+                aria-pressed={showSamples}
+                title={showSamples ? "Hide sample points" : "Show sample points"}
+                aria-label={showSamples ? "Hide sample points" : "Show sample points"}
+                className="secondary-button"
+                style={{ width: 34, height: 30, display: "grid", placeItems: "center", padding: 0, fontSize: 16 }}
+              >
+                {showSamples ? "👁" : "🚫"}
+              </button>
+            </div>
+
+            <div style={{ width: "100%", minWidth: 0 }}>
+              <Plot
+                key={openedChart?.id ?? "built"}
+                data={[
+                  ...shownFigure.data.map((trace) => {
+                    const item = trace as { name?: string };
+                    return item.name === "Samples" ? { ...item, visible: showSamples } : trace;
+                  }),
+                  ...layerTraces,
+                ]}
+                frames={shownFigure.frames ?? []}
+                layout={tidyLayout(shownFigure.layout, legend, dark)}
+                config={{ responsive: true, displaylogo: false, displayModeBar: true, modeBarButtonsToRemove: ["lasso2d", "select2d"] }}
+                useResizeHandler
+                style={{ width: "100%" }}
+              />
+            </div>
+
+            <SavedLayers
+              figureData={result.figure.data}
+              figureLayout={result.figure.layout}
+              chartType={chart}
+              dark={dark}
+              onOverlay={setLayerTraces}
+              onOpen={(layer) => {
+                if (layer.kind === "figure") setOpenedChart(layer);
+              }}
+            />
+
+            {result.stats.length > 0 && (
+              <div style={{ overflow: "auto", maxHeight: 320, border: "1px solid var(--border)", borderRadius: 10 }}>
+                <table style={{ borderCollapse: "collapse", fontSize: 12, minWidth: "100%" }}>
+                  <thead>
+                    <tr>
+                      {statColumns.map((column) => (
+                        <th
+                          key={column}
+                          style={{ padding: "6px 10px", textAlign: "left", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap", position: "sticky", top: 0, background: "var(--surface)" }}
+                        >
+                          {column}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {result.stats.map((row, index) => (
+                      <tr key={index}>
+                        {statColumns.map((column) => (
+                          <td key={column} style={{ padding: "6px 10px", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>
+                            {row[column] ?? ""}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+      })()}
           </div>
         </>
       )}
-
-      {error && (
-        <div className="inline-error" role="alert">
-          {error}
-        </div>
-      )}
-
-      {result && (
-        <div style={{ display: "grid", gap: 12, minWidth: 0 }}>
-          <ChartActions
-            result={result}
-            label={CHART_INFO[chart].label}
-            fileName={selectedFile?.name ?? ""}
-            sheet={sheet}
-            spec={currentSpec()}
-            onSendToChat={onSendToChat}
-          />
-
-                    <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8 }}>
-            <small style={muted}>{showSamples ? "Samples shown" : "Samples hidden"}</small>
-            <button
-              type="button"
-              onClick={() => setShowSamples((previous) => !previous)}
-              aria-pressed={showSamples}
-              title={showSamples ? "Hide sample points" : "Show sample points"}
-              aria-label={showSamples ? "Hide sample points" : "Show sample points"}
-              className="secondary-button"
-              style={{ width: 34, height: 30, display: "grid", placeItems: "center", padding: 0, fontSize: 16 }}
-            >
-              {showSamples ? "👁" : "🚫"}
-            </button>
-          </div>
-
-          <div style={{ width: "100%", minWidth: 0 }}>
-            <Plot
-              data={result.figure.data.map((trace) => {
-                const item = trace as { name?: string };
-                return item.name === "Samples" ? { ...item, visible: showSamples } : trace;
-              })}
-              frames={result.figure.frames ?? []}
-              layout={tidyLayout(result.figure.layout, legend)}
-              config={{ responsive: true, displaylogo: false }}
-              useResizeHandler
-              style={{ width: "100%" }}
-            />
-          </div>
-
-          {result.stats.length > 0 && (
-                      <div style={{ width: "100%", minWidth: 0, position: "relative" }}>
-            <button
-              type="button"
-              onClick={() => setShowSamples((previous) => !previous)}
-              aria-pressed={showSamples}
-              title={showSamples ? "Hide sample points" : "Show sample points"}
-              aria-label={showSamples ? "Hide sample points" : "Show sample points"}
-              style={{
-                position: "absolute",
-                top: 8,
-                right: 8,
-                zIndex: 2,
-                width: 30,
-                height: 30,
-                display: "grid",
-                placeItems: "center",
-                borderRadius: 8,
-                border: "1px solid var(--border)",
-                background: "var(--surface)",
-                color: "inherit",
-                cursor: "pointer",
-                fontSize: 16,
-              }}
-            >
-              {showSamples ? "👁" : "🚫"}
-            </button>
-
-            <Plot
-              data={result.figure.data.map((trace) => {
-                const item = trace as { name?: string };
-                return item.name === "Samples" ? { ...item, visible: showSamples } : trace;
-              })}
-              frames={result.figure.frames ?? []}
-              layout={{ ...result.figure.layout, autosize: true, showlegend: legend }}
-              config={{ responsive: true, displaylogo: false }}
-              useResizeHandler
-              style={{ width: "100%" }}
-            />
-          </div>
-          )}
-        </div>
-      )}
-
       {/* SCIENTIFIC RENDER (3D) */}
 
       {category.id === "3d" && fields.length > 0 && (

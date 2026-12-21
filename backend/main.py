@@ -27,6 +27,7 @@ from report_export import EXPORTERS, safe_filename
 from section_routes import load_sections_for_ai, router as section_router, _owned_file as _owned_file_row, BUCKET as STORAGE_BUCKET
 from supabase_client import get_supabase_admin
 from data_routes import router as data_router
+from chart_routes import router as chart_router
 import data_engine
 import query_planner
 from visualization_routes import router as visualization_router
@@ -50,6 +51,7 @@ app = FastAPI(
 app.include_router(visualization_router)
 app.include_router(section_router)
 app.include_router(data_router)
+app.include_router(chart_router)
 app.include_router(geo_tools_router)
 
 @app.middleware("http")

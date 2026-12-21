@@ -87,8 +87,12 @@ export function SectionPicker({
     `${section.title} ${section.preview}`.toLowerCase().includes(filter.trim().toLowerCase())
   );
 
-  function toggle(id: string, chars: number) {
-    onChange(picked.some((item) => item.id === id) ? picked.filter((item) => item.id !== id) : [...picked, { id, chars }]);
+  function toggle(id: string, chars: number, title: string) {
+    onChange(
+      picked.some((item) => item.id === id)
+        ? picked.filter((item) => item.id !== id)
+        : [...picked, { id, chars, title }]
+    );
   }
 
   return (
@@ -176,7 +180,7 @@ export function SectionPicker({
                       type="checkbox"
                       checked={isPicked}
                       disabled={!isPicked && !fits}
-                      onChange={() => toggle(section.id, section.char_count)}
+                      onChange={() => toggle(section.id, section.char_count, section.title)}
                       style={{ marginTop: 3 }}
                     />
                     <span style={{ flex: 1, minWidth: 0 }}>
