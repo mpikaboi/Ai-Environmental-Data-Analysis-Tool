@@ -112,7 +112,7 @@ export function templateLabel(type: string) {
 
 // -------------------------------------------------------------- stored content
 
-export type Origin = "calculated" | "ai" | "recorded";
+export type Origin = "calculated" | "recorded" | "ai_interpretation" | "template";
 
 export type ReportBlock =
   | { kind: "paragraph"; text: string; origin?: Origin }
@@ -1557,5 +1557,136 @@ export function compareVersions(
     addedLines: sections.reduce((sum, section) => sum + section.added.length, 0),
     removedLines: sections.reduce((sum, section) => sum + section.removed.length, 0),
     changedSections: sections.filter((section) => section.status !== "unchanged").length,
+  };
+}
+// ------------------------------------------------- readers for saved results
+
+export type StatisticsColumn = {
+  name: string;
+  dtype: string;
+  numeric: boolean;
+  count: number;
+  missing: number;
+  mean: number | null;
+  std: number | null;
+  min: number | null;
+  median: number | null;
+  max: number | null;
+  outliers: number | null;
+  unique: number;
+  top_values: { value: string; count: number }[];
+};
+
+export type StatisticsData = {
+  source_file: string;
+  rows: number;
+  column_count: number;
+  missing_cells: number;
+  duplicate_rows: number;
+  columns: StatisticsColumn[];
+};
+
+export type FindingData = {
+  finding: string;
+  metric: string | null;
+  value: number | string | null;
+  unit: string | null;
+  interpretation: string | null;
+  evidence: {
+    source_file: string | null;
+    source_column: string | null;
+    sample_count: number | null;
+  };
+};
+
+export type InterpretationData = {
+  narrative: string;
+  model: string | null;
+  question: string | null;
+};
+
+function numberOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function textOrNull(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+/** Formats a number for display. Missing values show as a dash. */
+export function formatNumber(value: number | string | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "string") return value;
+  if (!Number.isFinite(value)) return "—";
+  return value.toLocaleString(undefined, { maximumFractionDigits: 4 });
+}
+
+/** Reads a stored calculated-statistics record. Returns null if the stored data is not in that shape. */
+export function readStatistics(data: unknown): StatisticsData | null {
+  if (!isStatRecord(data)) return null;
+
+  return {
+    source_file: data.source_file,
+    rows: numberOrNull(data.rows) ?? 0,
+    column_count: numberOrNull(data.column_count) ?? data.columns.length,
+    missing_cells: numberOrNull(data.missing_cells) ?? 0,
+    duplicate_rows: numberOrNull(data.duplicate_rows) ?? 0,
+    columns: data.columns.map((column) => ({
+      name: String(column.name),
+      dtype: String(column.dtype ?? ""),
+      numeric: typeof column.mean !== "undefined",
+      count: numberOrNull(column.count) ?? 0,
+      missing: numberOrNull(column.missing) ?? 0,
+      mean: numberOrNull(column.mean),
+      std: numberOrNull(column.std),
+      min: numberOrNull(column.min),
+      median: numberOrNull(column.median),
+      max: numberOrNull(column.max),
+      outliers: numberOrNull(column.outliers_iqr),
+      unique: numberOrNull(column.unique) ?? 0,
+      top_values: Array.isArray(column.top_values) ? column.top_values : [],
+    })),
+  };
+}
+
+/** Reads a stored finding. Returns null if the stored data is not in that shape. */
+export function readFinding(data: unknown): FindingData | null {
+  if (!data || typeof data !== "object") return null;
+
+  const record = data as Record<string, unknown>;
+  const finding = textOrNull(record.finding);
+
+  if (!finding) return null;
+
+  const value = record.value;
+  const evidence = (record.evidence ?? {}) as Record<string, unknown>;
+
+  return {
+    finding,
+    metric: textOrNull(record.metric),
+    value: typeof value === "number" || typeof value === "string" ? value : null,
+    unit: textOrNull(record.unit),
+    interpretation: textOrNull(record.interpretation),
+    evidence: {
+      source_file: textOrNull(evidence.source_file),
+      source_column: textOrNull(evidence.source_column),
+      sample_count: numberOrNull(evidence.sample_count),
+    },
+  };
+}
+
+/** Reads a stored AI interpretation. Returns null if there is no narrative text. */
+export function readInterpretation(data: unknown): InterpretationData | null {
+  if (!data || typeof data !== "object") return null;
+
+  const record = data as Record<string, unknown>;
+  const narrative = textOrNull(record.narrative);
+
+  if (!narrative) return null;
+
+  return {
+    narrative,
+    model: textOrNull(record.model),
+    question: textOrNull(record.question),
   };
 }

@@ -6,11 +6,13 @@ import { listFiles, type StoredFile } from "../../lib/db";
 import { isTableFile } from "../../lib/dataExplorer";
 import { setActiveDataset, useActiveDataset } from "../../lib/datasetStore";
 import { tidyLayout } from "../../lib/chartLayout";
-import { figureExtent, type LoadedLayer } from "../../lib/chartStore";
+import { figureExtent, payloadFromFigure, type LoadedLayer } from "../../lib/chartStore";
 import { useLayerTraces } from "../../lib/useLayerTraces";
 import { SavedLayers } from "./SavedLayers";
 import { OpenedChartModal } from "./OpenedChartModal";
 import { ExportChartBar } from "./ExportChartBar";
+import { Cesium3DModal, type SurfaceGrid } from "./Cesium3DModal";
+
 import {
   buildChart,
   fetchSchema,
@@ -390,6 +392,7 @@ export function ChartStudio({
   const numeric = fields.filter((field) => field.kind === "numeric");
   const selectedFile = datasets.find((item) => item.id === datasetId);
   const inChat = linkedIds.includes(datasetId);
+  const [threeD, setThreeD] = useState(false);
 
   function refreshLinks() {
     setLinking(true);
@@ -661,6 +664,17 @@ export function ChartStudio({
       setRenderError(messageOf(failure, "The scientific render failed."));
     } finally {
       setRendering(false);
+    }
+  }
+
+    // The contour grid for the 3D view (contour charts only).
+  let surfaceGrid: SurfaceGrid | null = null;
+
+  if (result && chart === "contour") {
+    try {
+      surfaceGrid = payloadFromFigure(result.figure.data, result.figure.layout, "surface", "grd").grid ?? null;
+    } catch {
+      surfaceGrid = null;
     }
   }
 
@@ -1247,6 +1261,16 @@ export function ChartStudio({
                     onSaved={() => setSavedVersion((value) => value + 1)}
                     onSendToChat={onSendToChat}
                   />
+                                    {surfaceGrid && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => setThreeD(true)}
+                      style={{ padding: "6px 10px", fontSize: 12, justifySelf: "start" }}
+                    >
+                      3D view (Cesium)
+                    </button>
+                  )}
 
                   {result.stats.length > 0 && (
                     <div
@@ -1362,6 +1386,7 @@ export function ChartStudio({
 
       {/* OPENED SAVED CHART (modal, whatever chart is on screen) */}
 
+     
       {openedChart?.kind === "figure" && (
         <OpenedChartModal
         
@@ -1377,7 +1402,14 @@ export function ChartStudio({
           onSendToChat={onSendToChat}
         />
       )}
-
+      {threeD && surfaceGrid && (
+        <Cesium3DModal
+          grid={surfaceGrid}
+          epsg={32735}
+          interval={contourInterval ? Number(contourInterval) : undefined}
+          onClose={() => setThreeD(false)}
+        />
+      )}
       {/* SAVED CHARTS (always visible, whatever chart is on screen) */}
 
       <SavedLayers

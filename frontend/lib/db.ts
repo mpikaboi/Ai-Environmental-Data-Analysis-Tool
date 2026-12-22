@@ -651,3 +651,160 @@ export async function moveFilesToFolder(fileIds: string[], folderId: string | nu
 
   if (error) fail(error);
 }
+// ------------------------------------------------------- saved analyses
+
+export type AnalysisSummary = {
+  id: string;
+  title: string;
+  updated_at: string;
+  project_id: string | null;
+  project_name: string | null;
+  run_count: number;
+  result_count: number;
+  file_count: number;
+  report_count: number;
+};
+
+export type AnalysisDetail = {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  project_name: string | null;
+  runs: { id: string; prompt: string; result: string; model: string | null; created_at: string }[];
+  files: { id: string; name: string; file_type: string; size_bytes: number; created_at: string }[];
+  results: {
+    id: string;
+    result_type: string;
+    result_data: Record<string, unknown>;
+    created_at: string;
+  }[];
+};
+
+/** Counts how many rows in a table belong to each analysis. */
+function countByAnalysis(rows: { analysis_id: string | null }[] | null): Map<string, number> {
+  const counts = new Map<string, number>();
+
+  for (const row of rows ?? []) {
+    if (row.analysis_id) counts.set(row.analysis_id, (counts.get(row.analysis_id) ?? 0) + 1);
+  }
+
+  return counts;
+}
+
+export async function listAnalyses(): Promise<AnalysisSummary[]> {
+  const supabase = getSupabase();
+
+  const [analyses, projects, runs, results, files, sources] = await Promise.all([
+    supabase
+      .from("analyses")
+      .select("id,title,updated_at,project_id")
+      .order("updated_at", { ascending: false })
+      .limit(200),
+    supabase.from("projects").select("id,name"),
+    supabase.from("analysis_runs").select("analysis_id"),
+    supabase.from("analysis_results").select("analysis_id"),
+    supabase.from("analysis_files").select("analysis_id"),
+    supabase.from("report_sources").select("analysis_id,report_id"),
+  ]);
+
+  for (const result of [analyses, projects, runs, results, files, sources]) {
+    if (result.error) fail(result.error);
+  }
+
+  const runCounts = countByAnalysis(runs.data as { analysis_id: string }[] | null);
+  const resultCounts = countByAnalysis(results.data as { analysis_id: string }[] | null);
+  const fileCounts = countByAnalysis(files.data as { analysis_id: string }[] | null);
+
+  // A report can use an analysis more than once, so count distinct reports per analysis.
+  const reportsByAnalysis = new Map<string, Set<string>>();
+
+  for (const row of (sources.data ?? []) as { analysis_id: string; report_id: string }[]) {
+    const set = reportsByAnalysis.get(row.analysis_id) ?? new Set<string>();
+    set.add(row.report_id);
+    reportsByAnalysis.set(row.analysis_id, set);
+  }
+
+  const projectNames = new Map(
+    ((projects.data ?? []) as { id: string; name: string }[]).map((item) => [item.id, item.name])
+  );
+
+  return ((analyses.data ?? []) as {
+    id: string;
+    title: string;
+    updated_at: string;
+    project_id: string | null;
+  }[]).map((row) => ({
+    id: row.id,
+    title: row.title,
+    updated_at: row.updated_at,
+    project_id: row.project_id,
+    project_name: row.project_id ? projectNames.get(row.project_id) ?? null : null,
+    run_count: runCounts.get(row.id) ?? 0,
+    result_count: resultCounts.get(row.id) ?? 0,
+    file_count: fileCounts.get(row.id) ?? 0,
+    report_count: reportsByAnalysis.get(row.id)?.size ?? 0,
+  }));
+}
+
+export async function getAnalysisDetail(analysisId: string): Promise<AnalysisDetail> {
+  const supabase = getSupabase();
+
+  const [analysis, runs, links, results] = await Promise.all([
+    supabase
+      .from("analyses")
+      .select("id,title,created_at,updated_at,project_id,projects(name)")
+      .eq("id", analysisId)
+      .single(),
+    supabase
+      .from("analysis_runs")
+      .select("id,prompt,result,model,created_at")
+      .eq("analysis_id", analysisId)
+      .order("created_at", { ascending: true }),
+    supabase
+      .from("analysis_files")
+      .select("files(id,name,file_type,size_bytes,created_at)")
+      .eq("analysis_id", analysisId),
+    supabase
+      .from("analysis_results")
+      .select("id,result_type,result_data,created_at")
+      .eq("analysis_id", analysisId)
+      .order("created_at", { ascending: true }),
+  ]);
+
+  for (const result of [analysis, runs, links, results]) {
+    if (result.error) fail(result.error);
+  }
+
+  if (!analysis.data) throw new Error("This analysis could not be found.");
+
+  const row = analysis.data as unknown as {
+    id: string;
+    title: string;
+    created_at: string;
+    updated_at: string;
+    projects: { name: string } | null;
+  };
+
+  const files = ((links.data ?? []) as unknown as { files: StoredFile | null }[])
+    .map((item) => item.files)
+    .filter((file): file is StoredFile => Boolean(file))
+    .map((file) => ({
+      id: file.id,
+      name: file.name,
+      file_type: file.file_type,
+      size_bytes: file.size_bytes,
+      created_at: file.created_at,
+    }));
+
+  return {
+    id: row.id,
+    title: row.title,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    project_name: row.projects?.name ?? null,
+    runs: (runs.data ?? []) as AnalysisDetail["runs"],
+    files,
+    results: (results.data ?? []) as AnalysisDetail["results"],
+  };
+}
