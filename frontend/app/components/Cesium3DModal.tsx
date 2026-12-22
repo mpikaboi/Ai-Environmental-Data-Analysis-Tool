@@ -6,6 +6,7 @@ import { API_URL } from "../../lib/config";
 import { authFetch, formatApiError } from "../../lib/authFetch";
 import { exportLayer } from "../../lib/chartStore";
 import { messageOf, muted } from "./viewKit";
+import { TerrainRenderPanel } from "./TerrainRenderPanel";
 
 export type SurfaceGrid = { xs: number[]; ys: number[]; z: (number | null)[][] };
 
@@ -537,7 +538,7 @@ export function Cesium3DModal({
         {/* THE 3D VIEW */}
 
         <div ref={hostRef} style={{ flex: "1 1 auto", minHeight: 0, borderRadius: 10, overflow: "hidden" }} />
-
+        <TerrainRenderPanel grid={grid} />
         {status !== "ready" && (
           <small role={status === "error" ? "alert" : "status"} style={status === "error" ? { color: "#ff8a8a" } : muted}>
             {message}
