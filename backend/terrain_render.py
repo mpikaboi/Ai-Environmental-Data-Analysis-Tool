@@ -1,20 +1,16 @@
 """
-High-resolution terrain images from a contour grid.
+High-resolution terrain still images from a contour grid.
 
 Engines
   matplotlib  CPU rendering. Works on any Windows machine.
   pyvista     OpenGL rendering with anti-aliasing. Falls back to matplotlib if it cannot start.
-
-Outputs
-  render_terrain()    one image at the chosen camera angle (PNG)
-  render_turntable()  an animated GIF that rotates the model through 360 degrees
 """
 
 from __future__ import annotations
 
 import io
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 from scipy import ndimage
@@ -27,9 +23,6 @@ ENGINES = ("auto", "matplotlib", "pyvista")
 MIN_NODES = 100
 MATPLOTLIB_MAX_NODES = 300
 PYVISTA_MAX_NODES = 400
-
-MIN_FRAMES = 4
-MAX_FRAMES = 36
 
 
 class TerrainError(ValueError):
@@ -53,7 +46,7 @@ class RenderSettings:
 
 @dataclass(frozen=True)
 class RenderResult:
-    data: bytes   # PNG or GIF bytes
+    data: bytes   # PNG bytes
     engine: str   # the engine that actually drew the image
     note: str     # empty when everything went as requested
 
@@ -127,8 +120,7 @@ def _resample(x: np.ndarray, y: np.ndarray, values: np.ndarray, nodes: int):
     return new_x, new_y, new_z
 
 
-def prepare(xs, ys, z, settings: RenderSettings, max_nodes: int) -> Prepared:
-    """Cleans and resamples the grid once. Every frame of an animation reuses the result."""
+def _prepare(xs, ys, z, settings: RenderSettings, max_nodes: int) -> Prepared:
     x, y, values = clean_grid(xs, ys, z)
     nodes = min(settings.nodes, max_nodes)
     note = f"Grid reduced to {nodes} nodes per side." if nodes < settings.nodes else ""
@@ -215,7 +207,9 @@ def _draw_pyvista(p: Prepared, settings: RenderSettings, width: int) -> bytes:
     grid_x, grid_y = np.meshgrid(p.x, p.y)
     mesh = pv.StructuredGrid(grid_x, grid_y, heights)
     mesh["elevation"] = p.z.ravel(order="F")
-    mesh = mesh.extract_surface().compute_normals(cell_normals=False, point_normals=True, inplace=False)
+    mesh = mesh.extract_surface(algorithm="dataset_surface").compute_normals(
+        cell_normals=False, point_normals=True, inplace=False
+    )
 
     centre = np.array(mesh.center)
     bounds = mesh.bounds
@@ -235,7 +229,6 @@ def _draw_pyvista(p: Prepared, settings: RenderSettings, width: int) -> bytes:
             scalar_bar_args={"title": "Elevation (Z units)", "color": "white"},
         )
 
-        # Light from the chosen direction, with a soft fill from above.
         plotter.remove_all_lights()
         direction = _light_direction(settings.azimuth, settings.light_elevation)
         plotter.add_light(
@@ -249,7 +242,6 @@ def _draw_pyvista(p: Prepared, settings: RenderSettings, width: int) -> bytes:
             )
         )
 
-        # Camera: rotation (azimuth), tilt (elevation) and zoom (distance).
         distance = span * 1.8 / settings.zoom
         az = math.radians(settings.camera_azimuth)
         el = math.radians(settings.camera_elevation)
@@ -270,86 +262,24 @@ def _draw_pyvista(p: Prepared, settings: RenderSettings, width: int) -> bytes:
     return buffer.getvalue()
 
 
-def _draw(p: Prepared, settings: RenderSettings, width: int, engine: str) -> tuple[bytes, str, str]:
-    """Draws one frame. Returns (PNG bytes, engine used, note)."""
-    if engine == "pyvista":
-        try:
-            return _draw_pyvista(p, settings, width), "pyvista", ""
-        except Exception as error:
-            # OpenGL support differs between machines, so fall back rather than fail.
-            note = f"PyVista could not start ({type(error).__name__}), so Matplotlib drew the image."
-            return _draw_matplotlib(p, settings, width), "matplotlib", note
-
-    return _draw_matplotlib(p, settings, width), "matplotlib", ""
-
-
-def _max_nodes(engine: str) -> int:
-    return PYVISTA_MAX_NODES if engine == "pyvista" else MATPLOTLIB_MAX_NODES
-
-
 def render_terrain(xs, ys, z, settings: RenderSettings) -> RenderResult:
     """One shaded terrain image (PNG) at the chosen camera angle."""
     _validate(settings)
     width = RESOLUTIONS[settings.resolution]
-    prepared = prepare(xs, ys, z, settings, _max_nodes(settings.engine))
-    png, engine, note = _draw(prepared, settings, width, settings.engine)
-    notes = " ".join(item for item in (prepared.note, note) if item)
-    return RenderResult(data=png, engine=engine, note=notes)
 
+    if settings.engine == "pyvista":
+        prepared = _prepare(xs, ys, z, settings, PYVISTA_MAX_NODES)
+        try:
+            png = _draw_pyvista(prepared, settings, width)
+            return RenderResult(data=png, engine="pyvista", note=prepared.note)
+        except Exception as error:
+            # OpenGL support differs between machines, so fall back rather than fail.
+            fallback = f"PyVista could not start ({type(error).__name__}), so Matplotlib drew the image."
+            notes = " ".join(item for item in (prepared.note, fallback) if item)
+            prepared = _prepare(xs, ys, z, settings, MATPLOTLIB_MAX_NODES)
+            png = _draw_matplotlib(prepared, settings, width)
+            return RenderResult(data=png, engine="matplotlib", note=" ".join(item for item in (notes, prepared.note) if item))
 
-def render_turntable(
-    xs,
-    ys,
-    z,
-    settings: RenderSettings,
-    frames: int = 24,
-    duration_ms: int = 120,
-) -> RenderResult:
-    """An animated GIF that rotates the model through a full turn."""
-    _validate(settings)
-
-    if not (MIN_FRAMES <= frames <= MAX_FRAMES):
-        raise TerrainError(f"Frames must be between {MIN_FRAMES} and {MAX_FRAMES}.")
-    if not (40 <= duration_ms <= 1000):
-        raise TerrainError("Frame duration must be between 40 and 1000 milliseconds.")
-
-    from PIL import Image
-
-    width = RESOLUTIONS[settings.resolution]
-    prepared = prepare(xs, ys, z, settings, _max_nodes(settings.engine))
-
-    engine_request = settings.engine
-    engine_used = "matplotlib"
-    notes = [prepared.note] if prepared.note else []
-    images = []
-
-    for index in range(frames):
-        angle = (settings.camera_azimuth + 360.0 * index / frames) % 360.0
-        frame_settings = replace(settings, camera_azimuth=angle)
-
-        png, used, frame_note = _draw(prepared, frame_settings, width, engine_request)
-
-        if frame_note:
-            notes.append(frame_note)
-            # PyVista failed once: draw the rest with Matplotlib instead of retrying every frame.
-            engine_request = "matplotlib"
-
-        engine_used = used
-        frame = Image.open(io.BytesIO(png)).convert("RGB")
-        images.append(frame.convert("P", palette=Image.Palette.ADAPTIVE))
-
-    buffer = io.BytesIO()
-    images[0].save(
-        buffer,
-        format="GIF",
-        save_all=True,
-        append_images=images[1:],
-        duration=duration_ms,
-        loop=0,
-    )
-
-    return RenderResult(
-        data=buffer.getvalue(),
-        engine=engine_used,
-        note=" ".join(dict.fromkeys(notes)),
-    )
+    prepared = _prepare(xs, ys, z, settings, MATPLOTLIB_MAX_NODES)
+    png = _draw_matplotlib(prepared, settings, width)
+    return RenderResult(data=png, engine="matplotlib", note=prepared.note)

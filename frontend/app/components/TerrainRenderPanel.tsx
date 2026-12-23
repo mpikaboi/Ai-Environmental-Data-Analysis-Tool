@@ -1,28 +1,110 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
+import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { API_URL } from "../../lib/config";
 import { authFetch, formatApiError } from "../../lib/authFetch";
 import { inputStyle, messageOf, muted } from "./viewKit";
 
 export type TerrainGrid = { xs: number[]; ys: number[]; z: (number | null)[][] };
 
+// The Plotly engine is loaded only when the viewer opens.
+const Plot = dynamic(
+  async () => {
+    // @ts-ignore - plotly.js-dist-min ships without type declarations
+    const Plotly = (await import("plotly.js-dist-min")).default;
+    // @ts-ignore - the factory has no type declarations in this setup
+    const factory = (await import("react-plotly.js/factory")).default;
+    return factory(Plotly);
+  },
+  { ssr: false, loading: () => <small style={muted}>Loading the 3D viewer…</small> },
+) as unknown as ComponentType<Record<string, unknown>>;
+
+/** Terrain colours from low to high, used for the interactive view. */
+const RAMP: [number, string][] = [
+  [0, "rgb(26,122,74)"],
+  [0.3, "rgb(127,191,90)"],
+  [0.55, "rgb(230,210,122)"],
+  [0.8, "rgb(176,122,60)"],
+  [1, "rgb(255,255,255)"],
+];
+
 const COLOURMAPS = ["gist_earth", "terrain", "viridis", "magma", "cividis", "turbo"];
 const SIZES = ["1280x720", "1920x1080", "3840x2160"];
 const ENGINES = [
   { value: "pyvista", label: "PyVista (OpenGL, best quality)" },
   { value: "matplotlib", label: "Matplotlib (works everywhere)" },
-  { value: "auto", label: "Automatic (Matplotlib)" },
 ];
 
-type Output = {
-  url: string;
-  kind: "png" | "gif";
-  engine: string;
-  note: string;
-  seconds: number;
-  size: string;
-};
+type StillOutput = { url: string; engine: string; note: string; seconds: number; size: string };
+
+function useDarkTheme() {
+  const [dark, setDark] = useState(false);
+
+  useEffect(() => {
+    const compute = () => {
+      const attribute = document.documentElement.dataset.theme;
+      setDark(attribute ? attribute === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches);
+    };
+
+    compute();
+    const observer = new MutationObserver(compute);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => observer.disconnect();
+  }, []);
+
+  return dark;
+}
+
+/** Direction towards the light. Azimuth is clockwise from north, elevation is above the ground. */
+function lightVector(azimuth: number, elevation: number): [number, number, number] {
+  const az = (azimuth * Math.PI) / 180;
+  const el = (elevation * Math.PI) / 180;
+  return [Math.cos(el) * Math.sin(az), Math.cos(el) * Math.cos(az), Math.sin(el)];
+}
+
+/** Camera position for a given rotation, tilt and zoom. */
+function eyePosition(azimuth: number, elevation: number, zoom: number) {
+  const az = (azimuth * Math.PI) / 180;
+  const el = (elevation * Math.PI) / 180;
+  const radius = 1.9 / zoom;
+
+  return {
+    x: radius * Math.cos(el) * Math.sin(az),
+    y: radius * Math.cos(el) * Math.cos(az),
+    z: radius * Math.sin(el),
+  };
+}
+
+/**
+ * Converts the grid into plot coordinates. X and Y are scaled to 0–1 so the surface fits the view,
+ * and heights keep their true proportions to X and Y, multiplied by the vertical exaggeration.
+ */
+function prepareSurface(grid: TerrainGrid, exaggeration: number) {
+  const x0 = Math.min(...grid.xs);
+  const x1 = Math.max(...grid.xs);
+  const y0 = Math.min(...grid.ys);
+  const y1 = Math.max(...grid.ys);
+  const span = Math.max(x1 - x0, y1 - y0) || 1;
+
+  const heights = grid.z.flat().filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  const low = heights.length ? Math.min(...heights) : 0;
+  const high = heights.length ? Math.max(...heights) : 1;
+
+  const scaledHeight = (value: number) => ((value - low) / span) * exaggeration;
+
+  return {
+    x: grid.xs.map((value) => (value - x0) / span),
+    y: grid.ys.map((value) => (value - y0) / span),
+    z: grid.z.map((row) =>
+      row.map((value) => (typeof value === "number" && Number.isFinite(value) ? scaledHeight(value) : null)),
+    ),
+    real: grid.z,
+    low,
+    high,
+    top: scaledHeight(high),
+  };
+}
 
 function Slider({
   label,
@@ -42,7 +124,7 @@ function Slider({
   onChange: (value: number) => void;
 }) {
   return (
-    <label style={{ display: "grid", gap: 4, minWidth: 180 }}>
+    <label style={{ display: "grid", gap: 4, minWidth: 170 }}>
       <span style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.06em" }}>
         {label}: {format ? format(value) : value}
       </span>
@@ -59,27 +141,35 @@ function Slider({
 }
 
 /**
- * Renders the terrain on the server (PyVista or Matplotlib) as a PNG, or as an animated GIF
- * that turns the model through a full rotation. The settings change how the image looks,
- * never the elevations.
+ * The terrain as an interactive 3D view (drag to rotate, scroll to zoom), plus a high-resolution
+ * still image rendered on the server. The settings change how the terrain looks, never the elevations.
  */
 export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
+  const dark = useDarkTheme();
+
   const [open, setOpen] = useState(false);
-  const [engine, setEngine] = useState("pyvista");
-  const [nodes, setNodes] = useState(300);
+
+  // Shared appearance (used by the interactive view and the still image)
   const [exaggeration, setExaggeration] = useState(2);
   const [lightAzimuth, setLightAzimuth] = useState(315);
   const [lightElevation, setLightElevation] = useState(40);
+  const [colormap, setColormap] = useState("gist_earth");
+
+  // Camera (the interactive view follows drag; the sliders set the starting angle)
   const [cameraAzimuth, setCameraAzimuth] = useState(0);
   const [cameraElevation, setCameraElevation] = useState(35);
   const [zoom, setZoom] = useState(1);
-  const [frames, setFrames] = useState(24);
-  const [colormap, setColormap] = useState("gist_earth");
+
+  const [showContours, setShowContours] = useState(true);
+
+  // Still image (server render)
+  const [engine, setEngine] = useState("pyvista");
+  const [nodes, setNodes] = useState(300);
   const [size, setSize] = useState("1920x1080");
   const [antiAlias, setAntiAlias] = useState(true);
-  const [busy, setBusy] = useState<"" | "png" | "gif">("");
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [output, setOutput] = useState<Output | null>(null);
+  const [still, setStill] = useState<StillOutput | null>(null);
 
   const controllerRef = useRef<AbortController | null>(null);
   const urlRef = useRef<string | null>(null);
@@ -92,6 +182,71 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
     };
   }, []);
 
+  const surface = useMemo(() => prepareSurface(grid, exaggeration), [grid, exaggeration]);
+
+  // The interactive plot. The light and exaggeration update the picture; the camera is kept while
+  // you drag, and only changes when the camera sliders change (uirevision).
+  const plotData = useMemo(() => {
+    const [lx, ly, lz] = lightVector(lightAzimuth, lightElevation);
+    const tickValues = [0, 0.25, 0.5, 0.75, 1];
+
+    return [
+      {
+        type: "surface",
+        x: surface.x,
+        y: surface.y,
+        z: surface.z,
+        customdata: surface.real,
+        colorscale: RAMP,
+        cmin: 0,
+        cmax: surface.top || 1,
+        showscale: true,
+        colorbar: {
+          title: { text: "Elevation" },
+          tickvals: tickValues.map((t) => t * (surface.top || 1)),
+          ticktext: tickValues.map((t) => (surface.low + t * (surface.high - surface.low)).toFixed(1)),
+          thickness: 14,
+          len: 0.7,
+        },
+        lighting: { ambient: 0.45, diffuse: 0.85, specular: 0.25, roughness: 0.5, fresnel: 0.2 },
+        lightposition: { x: lx * 50000, y: ly * 50000, z: lz * 50000 },
+        contours: {
+          z: {
+            show: showContours,
+            usecolormap: false,
+            color: dark ? "#ffffff" : "#1f2d35",
+            width: 1,
+            highlight: false,
+            project: { z: false },
+          },
+        },
+        hovertemplate: "Elevation: %{customdata:.2f}<extra></extra>",
+      },
+    ];
+  }, [surface, lightAzimuth, lightElevation, showContours, dark]);
+
+  const axisHidden = { showgrid: false, showticklabels: false, zeroline: false, showbackground: false, title: "" };
+
+  const plotLayout = useMemo(
+    () => ({
+      height: 560,
+      margin: { l: 0, r: 0, t: 0, b: 0 },
+      paper_bgcolor: "rgba(0,0,0,0)",
+      font: { color: dark ? "#e6eef1" : "#22313a" },
+      scene: {
+        aspectmode: "data",
+        xaxis: axisHidden,
+        yaxis: axisHidden,
+        zaxis: axisHidden,
+        bgcolor: "rgba(0,0,0,0)",
+        camera: { eye: eyePosition(cameraAzimuth, cameraElevation, zoom) },
+      },
+      // Changing the camera sliders resets the view. Everything else keeps the view you dragged to.
+      uirevision: `${cameraAzimuth}|${cameraElevation}|${zoom}`,
+    }),
+    [cameraAzimuth, cameraElevation, zoom, dark],
+  );
+
   function apply4kPreset() {
     setSize("3840x2160");
     setEngine("pyvista");
@@ -100,40 +255,39 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
     setAntiAlias(true);
   }
 
-  function settingsBody() {
-    return {
-      ...grid,
-      nodes,
-      exaggeration,
-      azimuth: lightAzimuth,
-      light_elevation: lightElevation,
-      camera_azimuth: cameraAzimuth,
-      camera_elevation: cameraElevation,
-      zoom,
-      colormap,
-      resolution: size,
-      engine,
-      anti_alias: antiAlias,
-    };
+  function resetView() {
+    setCameraAzimuth(0);
+    setCameraElevation(35);
+    setZoom(1);
   }
 
-  async function run(kind: "png" | "gif") {
+  async function renderStill() {
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
 
-    setBusy(kind);
+    setBusy(true);
     setError("");
     const started = performance.now();
 
     try {
-      const path = kind === "png" ? "/geo3d/render" : "/geo3d/turntable";
-      const body = kind === "png" ? settingsBody() : { ...settingsBody(), frames, duration_ms: 120 };
-
-      const response = await authFetch(`${API_URL}${path}`, {
+      const response = await authFetch(`${API_URL}/geo3d/render`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify({
+          ...grid,
+          nodes,
+          exaggeration,
+          azimuth: lightAzimuth,
+          light_elevation: lightElevation,
+          camera_azimuth: cameraAzimuth,
+          camera_elevation: cameraElevation,
+          zoom,
+          colormap,
+          resolution: size,
+          engine,
+          anti_alias: antiAlias,
+        }),
         signal: controller.signal,
       });
 
@@ -142,15 +296,13 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
         throw new Error(formatApiError(data?.detail, "The terrain image could not be rendered."));
       }
 
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(await response.blob());
 
       if (urlRef.current) URL.revokeObjectURL(urlRef.current);
       urlRef.current = url;
 
-      setOutput({
+      setStill({
         url,
-        kind,
         engine: response.headers.get("X-Terrain-Engine") ?? engine,
         note: response.headers.get("X-Terrain-Note") ?? "",
         seconds: (performance.now() - started) / 1000,
@@ -160,20 +312,18 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
       if (controller.signal.aborted) return;
       setError(messageOf(failure, "The terrain image could not be rendered."));
     } finally {
-      if (!controller.signal.aborted) setBusy("");
+      if (!controller.signal.aborted) setBusy(false);
     }
   }
 
-  function download() {
-    if (!output) return;
+  function downloadStill() {
+    if (!still) return;
 
     const link = document.createElement("a");
-    link.href = output.url;
-    link.download = `terrain_${output.size}_${output.engine}.${output.kind}`;
+    link.href = still.url;
+    link.download = `terrain_${still.size}_${still.engine}.png`;
     link.click();
   }
-
-  const fourK = size === "3840x2160";
 
   return (
     <div style={{ display: "grid", gap: 10, padding: 12, borderRadius: 10, border: "1px solid var(--border)" }}>
@@ -185,26 +335,16 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
           aria-expanded={open}
           style={{ fontSize: 12 }}
         >
-          {open ? "▾" : "▸"} High-resolution terrain
+          {open ? "▾" : "▸"} 3D terrain viewer
         </button>
-        <small style={muted}>Rendered on the server, downloadable as PNG or animated GIF.</small>
+        <small style={muted}>Drag to rotate, scroll to zoom. High-resolution images below.</small>
       </div>
 
       {open && (
         <>
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-            <button type="button" className="secondary-button" onClick={apply4kPreset} style={{ fontSize: 12 }}>
-              4K preset
-            </button>
-            {fourK && (
-              <small style={muted}>
-                4K needs PyVista. Matplotlib at 4K is slow, and a turntable at 4K can take several minutes.
-              </small>
-            )}
-          </div>
+          {/* INTERACTIVE VIEW */}
 
           <div style={{ display: "flex", gap: 18, flexWrap: "wrap", alignItems: "end" }}>
-            <Slider label="Grid nodes per side" value={nodes} min={100} max={400} step={10} onChange={setNodes} />
             <Slider
               label="Vertical exaggeration"
               value={exaggeration}
@@ -232,11 +372,15 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
               format={(value) => `${value}°`}
               onChange={setLightElevation}
             />
+            <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12 }}>
+              <input type="checkbox" checked={showContours} onChange={(event) => setShowContours(event.target.checked)} />
+              Contour lines
+            </label>
           </div>
 
           <div style={{ display: "flex", gap: 18, flexWrap: "wrap", alignItems: "end" }}>
             <Slider
-              label="Rotate model"
+              label="Starting rotation"
               value={cameraAzimuth}
               min={0}
               max={360}
@@ -245,7 +389,7 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
               onChange={setCameraAzimuth}
             />
             <Slider
-              label="Camera tilt"
+              label="Starting tilt"
               value={cameraElevation}
               min={5}
               max={85}
@@ -262,101 +406,102 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
               format={(value) => `${value.toFixed(1)}×`}
               onChange={setZoom}
             />
-            <Slider label="Turntable frames" value={frames} min={4} max={36} step={1} onChange={setFrames} />
+            <button type="button" className="secondary-button" onClick={resetView} style={{ fontSize: 12 }}>
+              Reset view
+            </button>
           </div>
 
-          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "end" }}>
-            <label style={{ display: "grid", gap: 4 }}>
-              <span style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase" }}>Engine</span>
-              <select value={engine} onChange={(event) => setEngine(event.target.value)} style={inputStyle}>
-                {ENGINES.map((item) => (
-                  <option key={item.value} value={item.value}>
-                    {item.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+          <Plot data={plotData} layout={plotLayout} config={{ responsive: true, displaylogo: false, scrollZoom: true }} useResizeHandler style={{ width: "100%" }} />
 
-            <label style={{ display: "grid", gap: 4 }}>
-              <span style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase" }}>Colour ramp</span>
-              <select value={colormap} onChange={(event) => setColormap(event.target.value)} style={inputStyle}>
-                {COLOURMAPS.map((name) => (
-                  <option key={name} value={name}>
-                    {name}
-                  </option>
-                ))}
-              </select>
-            </label>
+          {/* HIGH-RESOLUTION STILL IMAGE */}
 
-            <label style={{ display: "grid", gap: 4 }}>
-              <span style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase" }}>Output size</span>
-              <select value={size} onChange={(event) => setSize(event.target.value)} style={inputStyle}>
-                {SIZES.map((item) => (
-                  <option key={item} value={item}>
-                    {item}
-                  </option>
-                ))}
-              </select>
-            </label>
+          <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10, display: "grid", gap: 10 }}>
+            <strong style={{ fontSize: 13 }}>High-resolution image (server render)</strong>
+            <small style={muted}>
+              Uses the light, exaggeration, colour ramp and starting rotation and tilt above. Drag in the viewer to explore
+              first, then set the sliders to the angle you want to save.
+            </small>
 
-            <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12 }}>
-              <input type="checkbox" checked={antiAlias} onChange={(event) => setAntiAlias(event.target.checked)} />
-              Smooth edges (anti-aliasing)
-            </label>
-          </div>
-
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-            <button
-              type="button"
-              className="primary-button"
-              onClick={() => run("png")}
-              disabled={busy !== ""}
-              style={{ fontSize: 12 }}
-            >
-              {busy === "png" ? "Rendering…" : "Render image"}
-            </button>
-
-            <button
-              type="button"
-              className="primary-button"
-              onClick={() => run("gif")}
-              disabled={busy !== ""}
-              style={{ fontSize: 12 }}
-            >
-              {busy === "gif" ? "Rendering turntable…" : "Make rotating turntable (GIF)"}
-            </button>
-
-            {output && (
-              <button type="button" className="secondary-button" onClick={download} style={{ fontSize: 12 }}>
-                Download {output.kind.toUpperCase()}
+            <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "end" }}>
+              <button type="button" className="secondary-button" onClick={apply4kPreset} style={{ fontSize: 12 }}>
+                4K preset
               </button>
+
+              <label style={{ display: "grid", gap: 4 }}>
+                <span style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase" }}>Engine</span>
+                <select value={engine} onChange={(event) => setEngine(event.target.value)} style={inputStyle}>
+                  {ENGINES.map((item) => (
+                    <option key={item.value} value={item.value}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label style={{ display: "grid", gap: 4 }}>
+                <span style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase" }}>Output size</span>
+                <select value={size} onChange={(event) => setSize(event.target.value)} style={inputStyle}>
+                  {SIZES.map((item) => (
+                    <option key={item} value={item}>
+                      {item}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label style={{ display: "grid", gap: 4 }}>
+                <span style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase" }}>Colour ramp</span>
+                <select value={colormap} onChange={(event) => setColormap(event.target.value)} style={inputStyle}>
+                  {COLOURMAPS.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <Slider label="Grid nodes per side" value={nodes} min={100} max={400} step={10} onChange={setNodes} />
+
+              <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12 }}>
+                <input type="checkbox" checked={antiAlias} onChange={(event) => setAntiAlias(event.target.checked)} />
+                Smooth edges
+              </label>
+
+              <button type="button" className="primary-button" onClick={renderStill} disabled={busy} style={{ fontSize: 12 }}>
+                {busy ? "Rendering…" : "Render image"}
+              </button>
+
+              {still && (
+                <button type="button" className="secondary-button" onClick={downloadStill} style={{ fontSize: 12 }}>
+                  Download PNG
+                </button>
+              )}
+            </div>
+
+            {busy && <small style={muted}>PyVista at 4K can take several seconds.</small>}
+
+            {error && (
+              <small role="alert" style={{ color: "#ff8a8a" }}>
+                {error}
+              </small>
+            )}
+
+            {still && (
+              <small role="status" style={muted}>
+                Drawn with {still.engine} in {still.seconds.toFixed(1)} s · {still.size}
+                {still.note ? ` · ${still.note}` : ""}
+              </small>
+            )}
+
+            {still && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={still.url}
+                alt="High-resolution terrain"
+                style={{ width: "100%", borderRadius: 10, border: "1px solid var(--border)" }}
+              />
             )}
           </div>
-
-          {busy !== "" && <small style={muted}>This can take a while, especially with PyVista at 4K.</small>}
-
-          {error && (
-            <small role="alert" style={{ color: "#ff8a8a" }}>
-              {error}
-            </small>
-          )}
-
-          {output && (
-            <small role="status" style={muted}>
-              {output.kind === "png" ? "Image" : "Turntable"} drawn with {output.engine} in{" "}
-              {output.seconds.toFixed(1)} s · {output.size}
-              {output.note ? ` · ${output.note}` : ""}
-            </small>
-          )}
-
-          {output && (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={output.url}
-              alt={output.kind === "png" ? "High-resolution terrain" : "Rotating terrain"}
-              style={{ width: "100%", borderRadius: 10, border: "1px solid var(--border)" }}
-            />
-          )}
         </>
       )}
     </div>

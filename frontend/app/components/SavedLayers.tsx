@@ -29,6 +29,7 @@ export function SavedLayers({
   chartType,
   savedVersion,
   onOpen,
+  onModel,
   onDeleted,
 }: {
   figureData: unknown[];
@@ -37,6 +38,7 @@ export function SavedLayers({
   chartType: string;
   savedVersion: number;
   onOpen: (layer: LoadedLayer) => void;
+  onModel: (layer: LoadedLayer) => void;
   onDeleted: (id: string) => void;
 }) {
   const [layers, setLayers] = useState<SavedLayer[]>([]);
@@ -84,6 +86,16 @@ export function SavedLayers({
       onOpen(await loadLayer(layer.id));
     } catch (failure) {
       setError(messageOf(failure, "The chart could not be opened."));
+    }
+  }
+
+  async function model(layer: SavedLayer) {
+    setError("");
+
+    try {
+      onModel(await loadLayer(layer.id));
+    } catch (failure) {
+      setError(messageOf(failure, "The saved chart could not be loaded."));
     }
   }
 
@@ -167,9 +179,20 @@ export function SavedLayers({
                   Open
                 </button>
               )}
+
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => model(layer)}
+                title="Build a 3D model from this saved chart"
+              >
+                3D model
+              </button>
+
               <button type="button" className="secondary-button" onClick={() => download(layer)}>
                 Download
               </button>
+
               <button type="button" className="secondary-button" onClick={() => remove(layer)} aria-label={`Delete ${layer.title}`}>
                 Delete
               </button>

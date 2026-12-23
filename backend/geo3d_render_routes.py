@@ -1,5 +1,6 @@
 """
-Terrain image and turntable routes. Responses say which engine drew them and whether anything changed.
+Terrain still-image route. The response is a PNG, and its headers say which engine
+drew it and whether anything was changed.
 """
 
 from typing import Literal
@@ -9,7 +10,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from auth import get_current_user
-from terrain_render import RenderSettings, TerrainError, render_terrain, render_turntable
+from terrain_render import RenderSettings, TerrainError, render_terrain
 
 router = APIRouter(prefix="/geo3d", tags=["geo3d"])
 
@@ -34,14 +35,14 @@ class RenderIn(BaseModel):
     anti_alias: bool = True
 
 
-class TurntableIn(RenderIn):
-    resolution: Size = "1280x720"
-    frames: int = Field(default=24, ge=4, le=36)
-    duration_ms: int = Field(default=120, ge=40, le=1000)
+def _header_text(text: str) -> str:
+    """Headers must be plain ASCII on one line."""
+    return " ".join(text.encode("ascii", "replace").decode("ascii").split())[:500]
 
 
-def _settings(body: RenderIn) -> RenderSettings:
-    return RenderSettings(
+@router.post("/render")
+def render_terrain_image(body: RenderIn, user=Depends(get_current_user)):
+    settings = RenderSettings(
         nodes=body.nodes,
         exaggeration=body.exaggeration,
         azimuth=body.azimuth,
@@ -55,50 +56,19 @@ def _settings(body: RenderIn) -> RenderSettings:
         anti_alias=body.anti_alias,
     )
 
-
-def _header_text(text: str) -> str:
-    """Headers must be plain ASCII on one line."""
-    return " ".join(text.encode("ascii", "replace").decode("ascii").split())[:500]
-
-
-def _response(result, media_type: str, filename: str) -> Response:
-    return Response(
-        content=result.data,
-        media_type=media_type,
-        headers={
-            "Content-Disposition": f'inline; filename="{filename}"',
-            "X-Terrain-Engine": result.engine,
-            "X-Terrain-Note": _header_text(result.note),
-        },
-    )
-
-
-@router.post("/render")
-def render_terrain_image(body: RenderIn, user=Depends(get_current_user)):
     try:
-        result = render_terrain(body.xs, body.ys, body.z, _settings(body))
+        result = render_terrain(body.xs, body.ys, body.z, settings)
     except TerrainError as error:
         raise HTTPException(status_code=400, detail=str(error))
     except Exception as error:
         raise HTTPException(status_code=500, detail=f"The terrain image could not be rendered: {error}")
 
-    return _response(result, "image/png", "terrain.png")
-
-
-@router.post("/turntable")
-def render_terrain_turntable(body: TurntableIn, user=Depends(get_current_user)):
-    try:
-        result = render_turntable(
-            body.xs,
-            body.ys,
-            body.z,
-            _settings(body),
-            frames=body.frames,
-            duration_ms=body.duration_ms,
-        )
-    except TerrainError as error:
-        raise HTTPException(status_code=400, detail=str(error))
-    except Exception as error:
-        raise HTTPException(status_code=500, detail=f"The turntable could not be rendered: {error}")
-
-    return _response(result, "image/gif", "terrain_turntable.gif")
+    return Response(
+        content=result.data,
+        media_type="image/png",
+        headers={
+            "Content-Disposition": 'inline; filename="terrain.png"',
+            "X-Terrain-Engine": result.engine,
+            "X-Terrain-Note": _header_text(result.note),
+        },
+    )

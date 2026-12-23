@@ -10,6 +10,7 @@ from xml.etree import ElementTree as StdElementTree
 
 import httpx
 from geo3d_routes import router as geo3d_router
+from geo3d_model_routes import router as geo3d_model_router
 from geo3d_render_routes import router as geo3d_render_router
 import pandas as pd
 from defusedxml import ElementTree as SafeElementTree
@@ -57,6 +58,7 @@ app.include_router(chart_router)
 app.include_router(geo_tools_router)
 app.include_router(geo3d_router)
 app.include_router(geo3d_render_router)
+app.include_router(geo3d_model_router)
 
 @app.middleware("http")
 async def report_unexpected_errors(request, call_next):

@@ -12,6 +12,7 @@ import { SavedLayers } from "./SavedLayers";
 import { OpenedChartModal } from "./OpenedChartModal";
 import { ExportChartBar } from "./ExportChartBar";
 import { Cesium3DModal, type SurfaceGrid } from "./Cesium3DModal";
+import { SavedModelModal } from "./SavedModelModal";
 
 import {
   buildChart,
@@ -333,6 +334,7 @@ export function ChartStudio({
   const [linkedIds, setLinkedIds] = useState<string[]>(chatFileIds);
   const [linking, setLinking] = useState(false);
   const [linkError, setLinkError] = useState("");
+  const [modelLayer, setModelLayer] = useState<LoadedLayer | null>(null);
 
   const [datasetId, setDatasetId] = useState(shared?.fileId ?? "");
   const [sheet, setSheet] = useState(shared?.sheet ?? "");
@@ -1388,19 +1390,18 @@ export function ChartStudio({
 
      
       {openedChart?.kind === "figure" && (
-        <OpenedChartModal
-        
-          layer={openedChart}
-          loadedLayers={layers.loaded}
-          activeIds={activeLayerIds}
-          legend={legend}
-          dark={dark}
-          onClose={() => setOpenedChart(null)}
-          onAddLayer={addLayer}
-          onRemoveLayer={toggleLayer}
-          onSaved={() => setSavedVersion((value) => value + 1)}
-          onSendToChat={onSendToChat}
-        />
+              <SavedLayers
+        figureData={result?.figure.data ?? []}
+        figureLayout={result?.figure.layout ?? {}}
+        figureFrames={result?.figure.frames}
+        chartType={chart}
+        savedVersion={savedVersion}
+        onOpen={(layer) => {
+          if (layer.kind === "figure") setOpenedChart(layer);
+        }}
+        onModel={(layer) => setModelLayer(layer)}
+        onDeleted={(id) => setActiveLayerIds((previous) => previous.filter((item) => item !== id))}
+      />
       )}
       {threeD && surfaceGrid && (
         <Cesium3DModal
@@ -1412,7 +1413,7 @@ export function ChartStudio({
       )}
       {/* SAVED CHARTS (always visible, whatever chart is on screen) */}
 
-      <SavedLayers
+            <SavedLayers
         figureData={result?.figure.data ?? []}
         figureLayout={result?.figure.layout ?? {}}
         figureFrames={result?.figure.frames}
@@ -1421,6 +1422,7 @@ export function ChartStudio({
         onOpen={(layer) => {
           if (layer.kind === "figure") setOpenedChart(layer);
         }}
+        onModel={(layer) => setModelLayer(layer)}
         onDeleted={(id) => setActiveLayerIds((previous) => previous.filter((item) => item !== id))}
       />
 

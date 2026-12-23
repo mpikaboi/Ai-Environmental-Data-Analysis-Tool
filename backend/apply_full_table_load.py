@@ -1,175 +1,123 @@
-"""
-Adds contour controls to chart_builder3d.py: a fixed interval, minimum and maximum, fill between
-contours, labels, and major lines every Nth level. Invalid settings are refused with a clear message.
-Run once from the backend folder:  python contour_controls_backend.py
-"""
 
 from pathlib import Path
+import re
+import shutil
 import sys
 
-path = Path(__file__).resolve().parent / "chart_builder3d.py"
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
 
-if not path.exists():
-    sys.exit("chart_builder3d.py was not found in the backend folder.")
+PROJECT_ROOT = Path.cwd()
+TARGET_NAME = "WelcomeScene.tsx"
 
-text = path.read_text(encoding="utf-8")
+# --------------------------------------------------
+# FIND THE TARGET FILE
+# --------------------------------------------------
 
-if "def contour_range(" in text:
-    sys.exit("Contour controls are already applied. Nothing was written.")
+matches = [
+    path
+    for path in PROJECT_ROOT.rglob(TARGET_NAME)
+    if "node_modules" not in path.parts
+    and ".next" not in path.parts
+    and ".git" not in path.parts
+]
 
+if len(matches) == 0:
+    print("ERROR: WelcomeScene.tsx was not found.")
+    print("Run this script from your InsightAI project root.")
+    sys.exit(1)
 
-def replace_once(source: str, old: str, new: str, label: str) -> str:
-    count = source.count(old)
+if len(matches) > 1:
+    print("ERROR: Multiple WelcomeScene.tsx files found:")
+    for path in matches:
+        print(f" - {path}")
+    print("Please run the script after selecting the correct project copy.")
+    sys.exit(1)
 
-    if count != 1:
-        sys.exit(f"{label}: found {count} times (needs 1). Nothing was written. Send chart_builder3d.py to the assistant.")
+target = matches[0]
 
-    return source.replace(old, new)
+print(f"Target: {target}")
 
+# --------------------------------------------------
+# READ SOURCE
+# --------------------------------------------------
 
-SETTINGS_FUNCTIONS = '''MAX_LEVELS = 200
+source = target.read_text(encoding="utf-8")
 
+# --------------------------------------------------
+# CHECK EXISTING DECLARATION
+# --------------------------------------------------
 
-def contour_settings(spec: dict) -> dict:
-    """The contour choices the user made. Blank values mean automatic."""
-    major = int(_number(spec, "major_every", 5))
+old_declaration = """    const container = containerRef.current;
+    if (!container) return;
+"""
 
-    if not 0 <= major <= 50:
-        raise ValueError("Major line every must be between 0 and 50 (0 turns major lines off).")
+new_declaration = """    const sceneContainer = containerRef.current;
+    if (!sceneContainer) return;
+"""
 
-    return {
-        "interval": _number(spec, "contour_interval", None),
-        "min": _number(spec, "contour_min", None),
-        "max": _number(spec, "contour_max", None),
-        "fill": spec.get("contour_fill", True) is not False,
-        "labels": spec.get("contour_labels", True) is not False,
-        "major_every": major,
-    }
+if old_declaration not in source:
+    if new_declaration in source:
+        print("The container nullability fix is already applied.")
+        sys.exit(0)
 
+    print("ERROR: Expected container declaration was not found.")
+    print("No files have been changed.")
+    sys.exit(1)
 
-def contour_range(data: pd.DataFrame, settings: dict) -> dict:
-    """The first level, last level and step. Automatic levels stay on round numbers."""
-    low, high = float(data["z"].min()), float(data["z"].max())
-    vmin = settings["min"] if settings["min"] is not None else low
-    vmax = settings["max"] if settings["max"] is not None else high
+# --------------------------------------------------
+# REPLACE CONTAINER REFERENCES
+# --------------------------------------------------
 
-    if vmin >= vmax:
-        raise ValueError("The contour minimum must be below the maximum.")
-
-    interval = settings["interval"]
-
-    if interval is None:
-        return contour_levels(vmin, vmax)
-
-    if interval <= 0:
-        raise ValueError("The contour interval must be greater than zero.")
-
-    start = math.floor(vmin / interval) * interval
-    end = math.ceil(vmax / interval) * interval
-    count = round((end - start) / interval)
-
-    if count > MAX_LEVELS:
-        raise ValueError(
-            f"This interval would make {count} contour lines. Choose a larger interval (at most {MAX_LEVELS})."
-        )
-
-    return dict(start=round(start, 10), end=round(end, 10), size=interval)
-
-
-'''
-
-CONTOUR_BLOCK = '''    elif chart == "contour":
-        xs, ys, surface, checks = interpolate_grid(data, options)
-        levels = contour_range(data, settings)
-        dark_lines = settings["fill"]
-
-        if settings["fill"]:
-            fig.add_contour(
-                x=xs, y=ys, z=surface, name="Fill",
-                colorscale=scale,
-                colorbar=dict(title=zname),
-                contours=dict(coloring="heatmap", showlines=False, showlabels=False, **levels),
-                line=dict(width=0),
-                connectgaps=False,
-            )
-
-        minor_line = dict(width=1)
-
-        if dark_lines:
-            minor_line["color"] = "rgba(15, 29, 36, 0.55)"
-
-        major_every = settings["major_every"]
-
-        fig.add_contour(
-            x=xs, y=ys, z=surface, name="Contours",
-            colorscale=scale,
-            showscale=not settings["fill"],
-            colorbar=dict(title=zname),
-            contours=dict(
-                coloring="lines",
-                showlabels=settings["labels"] and major_every == 0,
-                labelfont=dict(size=10),
-                **levels,
-            ),
-            line=minor_line,
-            connectgaps=False,
-        )
-
-        if major_every:
-            major_step = levels["size"] * major_every
-            major_start = math.ceil(levels["start"] / major_step) * major_step
-            major_line = dict(width=2.4)
-
-            if dark_lines:
-                major_line["color"] = "#0f1d24"
-
-            fig.add_contour(
-                x=xs, y=ys, z=surface, name="Major contours",
-                colorscale=scale,
-                showscale=False,
-                contours=dict(
-                    coloring="lines",
-                    showlabels=settings["labels"],
-                    labelfont=dict(size=11),
-                    start=major_start,
-                    end=levels["end"],
-                    size=major_step,
-                ),
-                line=major_line,
-                connectgaps=False,
-            )
-
-'''
-
-text = replace_once(text, "TARGET_LEVELS = 12\n", "TARGET_LEVELS = 12\n", "levels constant anchor")
-text = replace_once(text, "def _sample_hover(name: str) -> str:\n", SETTINGS_FUNCTIONS + "def _sample_hover(name: str) -> str:\n", "settings functions")
-text = replace_once(
-    text,
-    "def _figure(chart, data, colour_values, colour_title, scale, zname, show_points, options, warnings):\n",
-    "def _figure(chart, data, colour_values, colour_title, scale, zname, show_points, options, settings, warnings):\n",
-    "figure signature",
-)
-text = replace_once(
-    text,
-    "    fig, checks = _figure(chart, data, colour_values, colour_title, scale, str(z), show_points, options, warnings)\n",
-    "    settings = contour_settings(spec)\n"
-    "    fig, checks = _figure(chart, data, colour_values, colour_title, scale, str(z), show_points, options, settings, warnings)\n",
-    "figure call",
+updated = source.replace(
+    old_declaration,
+    new_declaration,
+    1
 )
 
-start_marker = '    elif chart == "contour":\n'
-end_marker = "        if show_points:\n            fig.add_scatter(\n"
+# Replace standalone identifier only.
+# containerRef remains unchanged.
+updated = re.sub(
+    r"\bcontainer\b",
+    "sceneContainer",
+    updated
+)
 
-if text.count(start_marker) != 1 or text.count(end_marker) != 1:
-    sys.exit("The contour block could not be located once. Nothing was written. Send chart_builder3d.py to the assistant.")
+# --------------------------------------------------
+# VERIFY CHANGES
+# --------------------------------------------------
 
-start = text.index(start_marker)
-end = text.index(end_marker)
+if "const sceneContainer = containerRef.current;" not in updated:
+    print("ERROR: Could not verify the updated declaration.")
+    sys.exit(1)
 
-if end < start:
-    sys.exit("The contour block boundaries are out of order. Nothing was written. Send chart_builder3d.py to the assistant.")
+if re.search(r"\bcontainer\b", updated):
+    print("ERROR: Some old container references remain.")
+    sys.exit(1)
 
-text = text[:start] + CONTOUR_BLOCK + text[end:]
+# --------------------------------------------------
+# CREATE BACKUP
+# --------------------------------------------------
 
-path.write_text(text, encoding="utf-8")
-print("chart_builder3d.py updated: contour interval, range, fill, labels and major lines. Restart the backend.")
+backup = target.with_suffix(".tsx.bak")
+
+if backup.exists():
+    print(f"ERROR: Backup already exists: {backup}")
+    print("No files have been changed. Rename the backup first.")
+    sys.exit(1)
+
+shutil.copy2(target, backup)
+
+# --------------------------------------------------
+# SAVE UPDATED FILE
+# --------------------------------------------------
+
+target.write_text(updated, encoding="utf-8")
+
+print("\nSUCCESS")
+print("--------------------------------------------------")
+print(f"Updated: {target}")
+print(f"Backup:  {backup}")
+print("All standalone container references were renamed.")
+print("No other project files were modified.")
