@@ -166,8 +166,7 @@ function buildDem(Cesium: any, result: SurfaceResult, low: number, high: number)
 
 /**
  * A 3D view of the contours and the elevation model over a satellite basemap.
- * The elevation model is coloured by height, has a legend, can be exported as an ESRI or Surfer grid,
- * and can switch the ground to Cesium's world topography.
+ * The modal scrolls, so the high-resolution terrain panel below the viewer is always reachable.
  */
 export function Cesium3DModal({
   grid,
@@ -406,7 +405,8 @@ export function Cesium3DModal({
         aria-label="3D contours and elevation model"
         style={{
           width: "min(1200px, 100%)",
-          height: "min(92vh, 900px)",
+          maxHeight: "92vh",
+          overflowY: "auto",
           display: "flex",
           flexDirection: "column",
           gap: 10,
@@ -535,15 +535,22 @@ export function Cesium3DModal({
           </small>
         )}
 
-        {/* THE 3D VIEW */}
+        {/* THE 3D VIEW: fixed height, so the panel below stays reachable by scrolling */}
 
-        <div ref={hostRef} style={{ flex: "1 1 auto", minHeight: 0, borderRadius: 10, overflow: "hidden" }} />
-        <TerrainRenderPanel grid={grid} />
+        <div
+          ref={hostRef}
+          style={{ flex: "0 0 auto", height: "min(60vh, 540px)", borderRadius: 10, overflow: "hidden" }}
+        />
+
         {status !== "ready" && (
           <small role={status === "error" ? "alert" : "status"} style={status === "error" ? { color: "#ff8a8a" } : muted}>
             {message}
           </small>
         )}
+
+        {/* HIGH-RESOLUTION TERRAIN PANEL (server render) */}
+
+        <TerrainRenderPanel grid={grid} />
       </section>
     </div>,
     document.body,

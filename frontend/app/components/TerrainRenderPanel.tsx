@@ -36,7 +36,13 @@ const ENGINES = [
   { value: "matplotlib", label: "Matplotlib (works everywhere)" },
 ];
 
-type StillOutput = { url: string; engine: string; note: string; seconds: number; size: string };
+/** Degrees of image rotation per pixel of drag. Smaller is finer. */
+const DRAG_DEGREES_PER_PIXEL = 0.4;
+
+/** Waits this long after the last change before re-rendering, so dragging does not flood the server. */
+const RERENDER_DELAY_MS = 500;
+
+type StillOutput = { url: string; engine: string; note: string; seconds: number; size: string; azimuth: number };
 
 function useDarkTheme() {
   const [dark, setDark] = useState(false);
@@ -142,7 +148,7 @@ function Slider({
 
 /**
  * The terrain as an interactive 3D view (drag to rotate, scroll to zoom), plus a high-resolution
- * still image rendered on the server. The settings change how the terrain looks, never the elevations.
+ * PyVista image rendered on the server. Dragging the image rotates the model and re-renders it.
  */
 export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
   const dark = useDarkTheme();
@@ -155,14 +161,16 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
   const [lightElevation, setLightElevation] = useState(40);
   const [colormap, setColormap] = useState("gist_earth");
 
-  // Camera (the interactive view follows drag; the sliders set the starting angle)
+  // Interactive camera (drag in the viewer; the sliders set the starting angle)
   const [cameraAzimuth, setCameraAzimuth] = useState(0);
   const [cameraElevation, setCameraElevation] = useState(35);
   const [zoom, setZoom] = useState(1);
 
   const [showContours, setShowContours] = useState(true);
 
-  // Still image (server render)
+  // High-resolution image: its own rotation and tilt, changed by dragging the image or the sliders
+  const [imageAzimuth, setImageAzimuth] = useState(0);
+  const [imageTilt, setImageTilt] = useState(35);
   const [engine, setEngine] = useState("pyvista");
   const [nodes, setNodes] = useState(300);
   const [size, setSize] = useState("1920x1080");
@@ -173,11 +181,15 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
 
   const controllerRef = useRef<AbortController | null>(null);
   const urlRef = useRef<string | null>(null);
+  const dragRef = useRef<{ startX: number; startAzimuth: number } | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const renderedOnceRef = useRef(false);
 
-  // Cancel a running render and free the image when the panel closes.
+  // Cancel a running render, the re-render timer, and free the image when the panel closes.
   useEffect(() => {
     return () => {
       controllerRef.current?.abort();
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       if (urlRef.current) URL.revokeObjectURL(urlRef.current);
     };
   }, []);
@@ -255,12 +267,18 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
     setAntiAlias(true);
   }
 
-  function resetView() {
+  function resetInteractiveView() {
     setCameraAzimuth(0);
     setCameraElevation(35);
     setZoom(1);
   }
 
+  function resetImageAngle() {
+    setImageAzimuth(0);
+    setImageTilt(35);
+  }
+
+  /** Renders the PyVista image at the current image rotation and tilt. */
   async function renderStill() {
     controllerRef.current?.abort();
     const controller = new AbortController();
@@ -269,6 +287,7 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
     setBusy(true);
     setError("");
     const started = performance.now();
+    const azimuthAtStart = imageAzimuth;
 
     try {
       const response = await authFetch(`${API_URL}/geo3d/render`, {
@@ -280,8 +299,8 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
           exaggeration,
           azimuth: lightAzimuth,
           light_elevation: lightElevation,
-          camera_azimuth: cameraAzimuth,
-          camera_elevation: cameraElevation,
+          camera_azimuth: imageAzimuth,
+          camera_elevation: imageTilt,
           zoom,
           colormap,
           resolution: size,
@@ -300,6 +319,7 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
 
       if (urlRef.current) URL.revokeObjectURL(urlRef.current);
       urlRef.current = url;
+      renderedOnceRef.current = true;
 
       setStill({
         url,
@@ -307,6 +327,7 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
         note: response.headers.get("X-Terrain-Note") ?? "",
         seconds: (performance.now() - started) / 1000,
         size,
+        azimuth: azimuthAtStart,
       });
     } catch (failure) {
       if (controller.signal.aborted) return;
@@ -316,12 +337,47 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
     }
   }
 
+  // Once an image exists, changing its rotation or tilt re-renders it after a short pause.
+  // The first render is always started by the button, so this never runs on open.
+  useEffect(() => {
+    if (!renderedOnceRef.current) return;
+
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      renderStill();
+    }, RERENDER_DELAY_MS);
+
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [imageAzimuth, imageTilt]);
+
+  function onImagePointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (!still) return;
+    dragRef.current = { startX: event.clientX, startAzimuth: imageAzimuth };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function onImagePointerMove(event: React.PointerEvent<HTMLDivElement>) {
+    const drag = dragRef.current;
+    if (!drag) return;
+
+    const degrees = drag.startAzimuth + (event.clientX - drag.startX) * DRAG_DEGREES_PER_PIXEL;
+    setImageAzimuth(Math.round(((degrees % 360) + 360) % 360));
+  }
+
+  function onImagePointerUp() {
+    dragRef.current = null;
+  }
+
   function downloadStill() {
     if (!still) return;
 
     const link = document.createElement("a");
     link.href = still.url;
-    link.download = `terrain_${still.size}_${still.engine}.png`;
+    link.download = `terrain_${still.size}_${still.engine}_${Math.round(still.azimuth)}deg.png`;
     link.click();
   }
 
@@ -337,7 +393,7 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
         >
           {open ? "▾" : "▸"} 3D terrain viewer
         </button>
-        <small style={muted}>Drag to rotate, scroll to zoom. High-resolution images below.</small>
+        <small style={muted}>Drag to rotate, scroll to zoom. High-resolution image below.</small>
       </div>
 
       {open && (
@@ -406,20 +462,25 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
               format={(value) => `${value.toFixed(1)}×`}
               onChange={setZoom}
             />
-            <button type="button" className="secondary-button" onClick={resetView} style={{ fontSize: 12 }}>
+            <button type="button" className="secondary-button" onClick={resetInteractiveView} style={{ fontSize: 12 }}>
               Reset view
             </button>
           </div>
 
-          <Plot data={plotData} layout={plotLayout} config={{ responsive: true, displaylogo: false, scrollZoom: true }} useResizeHandler style={{ width: "100%" }} />
+          <Plot
+            data={plotData}
+            layout={plotLayout}
+            config={{ responsive: true, displaylogo: false, scrollZoom: true }}
+            useResizeHandler
+            style={{ width: "100%" }}
+          />
 
-          {/* HIGH-RESOLUTION STILL IMAGE */}
+          {/* HIGH-RESOLUTION IMAGE (server render, rotatable) */}
 
           <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10, display: "grid", gap: 10 }}>
-            <strong style={{ fontSize: 13 }}>High-resolution image (server render)</strong>
+            <strong style={{ fontSize: 13 }}>High-resolution image (PyVista)</strong>
             <small style={muted}>
-              Uses the light, exaggeration, colour ramp and starting rotation and tilt above. Drag in the viewer to explore
-              first, then set the sliders to the angle you want to save.
+              Render the image, then drag it left or right to rotate the model. It re-renders when you let go.
             </small>
 
             <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "end" }}>
@@ -468,7 +529,7 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
               </label>
 
               <button type="button" className="primary-button" onClick={renderStill} disabled={busy} style={{ fontSize: 12 }}>
-                {busy ? "Rendering…" : "Render image"}
+                {busy && !still ? "Rendering…" : still ? "Render again" : "Render image"}
               </button>
 
               {still && (
@@ -478,7 +539,33 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
               )}
             </div>
 
-            {busy && <small style={muted}>PyVista at 4K can take several seconds.</small>}
+            {still && (
+              <div style={{ display: "flex", gap: 18, flexWrap: "wrap", alignItems: "end" }}>
+                <Slider
+                  label="Rotate model"
+                  value={imageAzimuth}
+                  min={0}
+                  max={360}
+                  step={1}
+                  format={(value) => `${value}°`}
+                  onChange={setImageAzimuth}
+                />
+                <Slider
+                  label="Image tilt"
+                  value={imageTilt}
+                  min={5}
+                  max={85}
+                  step={1}
+                  format={(value) => `${value}°`}
+                  onChange={setImageTilt}
+                />
+                <button type="button" className="secondary-button" onClick={resetImageAngle} style={{ fontSize: 12 }}>
+                  Reset angle
+                </button>
+              </div>
+            )}
+
+            {busy && <small style={muted}>Rendering at {imageAzimuth}°. PyVista at 4K can take several seconds.</small>}
 
             {error && (
               <small role="alert" style={{ color: "#ff8a8a" }}>
@@ -488,18 +575,73 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
 
             {still && (
               <small role="status" style={muted}>
-                Drawn with {still.engine} in {still.seconds.toFixed(1)} s · {still.size}
+                Drawn with {still.engine} in {still.seconds.toFixed(1)} s · {still.size} · {still.azimuth}°
                 {still.note ? ` · ${still.note}` : ""}
               </small>
             )}
 
             {still && (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={still.url}
-                alt="High-resolution terrain"
-                style={{ width: "100%", borderRadius: 10, border: "1px solid var(--border)" }}
-              />
+              <div
+                onPointerDown={onImagePointerDown}
+                onPointerMove={onImagePointerMove}
+                onPointerUp={onImagePointerUp}
+                onPointerCancel={onImagePointerUp}
+                style={{
+                  position: "relative",
+                  borderRadius: 10,
+                  border: "1px solid var(--border)",
+                  overflow: "hidden",
+                  cursor: dragRef.current ? "grabbing" : "grab",
+                  touchAction: "none",
+                  userSelect: "none",
+                }}
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={still.url}
+                  alt="High-resolution terrain"
+                  draggable={false}
+                  style={{
+                    display: "block",
+                    width: "100%",
+                    opacity: busy ? 0.55 : 1,
+                    transition: "opacity 0.2s ease",
+                    pointerEvents: "none",
+                  }}
+                />
+
+                {busy && (
+                  <div
+                    style={{
+                      position: "absolute",
+                      inset: 0,
+                      display: "grid",
+                      placeItems: "center",
+                      fontSize: 13,
+                      color: "#fff",
+                      textShadow: "0 1px 6px rgba(0,0,0,0.8)",
+                    }}
+                  >
+                    Rendering at {imageAzimuth}°…
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    position: "absolute",
+                    left: 10,
+                    bottom: 10,
+                    padding: "4px 10px",
+                    borderRadius: 999,
+                    background: "rgba(0,0,0,0.55)",
+                    color: "#fff",
+                    fontSize: 11,
+                    pointerEvents: "none",
+                  }}
+                >
+                  ⟷ Drag to rotate
+                </div>
+              </div>
             )}
           </div>
         </>

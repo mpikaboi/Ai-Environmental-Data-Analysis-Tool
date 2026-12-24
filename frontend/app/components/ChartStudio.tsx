@@ -10,10 +10,9 @@ import { figureExtent, payloadFromFigure, type LoadedLayer } from "../../lib/cha
 import { useLayerTraces } from "../../lib/useLayerTraces";
 import { SavedLayers } from "./SavedLayers";
 import { OpenedChartModal } from "./OpenedChartModal";
+import { SavedModelModal } from "./SavedModelModal";
 import { ExportChartBar } from "./ExportChartBar";
 import { Cesium3DModal, type SurfaceGrid } from "./Cesium3DModal";
-import { SavedModelModal } from "./SavedModelModal";
-
 import {
   buildChart,
   fetchSchema,
@@ -334,7 +333,6 @@ export function ChartStudio({
   const [linkedIds, setLinkedIds] = useState<string[]>(chatFileIds);
   const [linking, setLinking] = useState(false);
   const [linkError, setLinkError] = useState("");
-  const [modelLayer, setModelLayer] = useState<LoadedLayer | null>(null);
 
   const [datasetId, setDatasetId] = useState(shared?.fileId ?? "");
   const [sheet, setSheet] = useState(shared?.sheet ?? "");
@@ -366,11 +364,13 @@ export function ChartStudio({
   const [showSamples, setShowSamples] = useState(true);
   const [dark, setDark] = useState(false);
 
-  // Saved charts: the chart opened in the modal, the layers added to the chart, and a counter
-  // that tells the saved list to reload after a save.
+  // Saved charts: the chart opened in the modal, the layers added to it, a counter that tells the
+  // saved list to reload after a save, the saved chart opened as a 3D model, and the 3D viewer.
   const [openedChart, setOpenedChart] = useState<LoadedLayer | null>(null);
+  const [modelLayer, setModelLayer] = useState<LoadedLayer | null>(null);
   const [activeLayerIds, setActiveLayerIds] = useState<string[]>([]);
   const [savedVersion, setSavedVersion] = useState(0);
+  const [threeD, setThreeD] = useState(false);
   const layers = useLayerTraces(activeLayerIds, dark);
   const layerTraces = layers.traces;
 
@@ -394,7 +394,6 @@ export function ChartStudio({
   const numeric = fields.filter((field) => field.kind === "numeric");
   const selectedFile = datasets.find((item) => item.id === datasetId);
   const inChat = linkedIds.includes(datasetId);
-  const [threeD, setThreeD] = useState(false);
 
   function refreshLinks() {
     setLinking(true);
@@ -439,6 +438,17 @@ export function ChartStudio({
     clearTimer();
     pinnedRef.current = false;
     setDrawerOpen(false);
+  }
+
+  /**
+   * Opens a saved chart. Its own layers are already stored in the file, so any layers that were
+   * added in the studio are cleared first. Otherwise they would be drawn a second time on top.
+   */
+  function openSavedChart(layer: LoadedLayer) {
+    if (layer.kind !== "figure") return;
+
+    setActiveLayerIds([]);
+    setOpenedChart(layer);
   }
 
   useEffect(() => () => clearTimer(), []);
@@ -669,7 +679,7 @@ export function ChartStudio({
     }
   }
 
-    // The contour grid for the 3D view (contour charts only).
+  // The contour grid for the 3D view (contour charts only).
   let surfaceGrid: SurfaceGrid | null = null;
 
   if (result && chart === "contour") {
@@ -1157,178 +1167,169 @@ export function ChartStudio({
           {/* BUILD */}
 
           <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", paddingTop: 4 }}>
-            <button
-              className="primary-button"
-              type="button"
-              onClick={build}
-              disabled={busy || !datasetId}
-            >
+            <button className="primary-button" type="button" onClick={build} disabled={busy || !datasetId}>
               {busy ? "Building…" : "Build chart"}
             </button>
+          </div>
 
-            {result && (() => {
-              const shownFigure = result.figure;
-              const allTraces = [...shownFigure.data, ...layerTraces];
-              const baseLayout = tidyLayout(shownFigure.layout, legend, dark);
+          {/* BUILT CHART */}
 
-              // With layers on the chart, both axes stay at the base chart's range, so nothing shrinks.
-              const extent =
-                layerTraces.length > 0 && !("scene" in shownFigure.layout)
-                  ? figureExtent(shownFigure.data)
-                  : null;
+          {result && (() => {
+            const shownFigure = result.figure;
+            const allTraces = [...shownFigure.data, ...layerTraces];
+            const baseLayout = tidyLayout(shownFigure.layout, legend, dark);
 
-              const layout = extent
-                ? {
-                    ...baseLayout,
-                    xaxis: { ...(baseLayout.xaxis as object), range: extent.x, autorange: false },
-                    yaxis: { ...(baseLayout.yaxis as object), range: extent.y, autorange: false },
-                  }
-                : baseLayout;
+            // With layers on the chart, both axes stay at the base chart's range, so nothing shrinks.
+            const extent =
+              layerTraces.length > 0 && !("scene" in shownFigure.layout)
+                ? figureExtent(shownFigure.data)
+                : null;
 
-              // The points that are drawn: the samples follow the eye button, and layers follow it too.
-              const drawn = allTraces.map((trace) =>
-                isSampleTrace(trace) ? { ...(trace as object), visible: showSamples } : trace,
-              );
+            const layout = extent
+              ? {
+                  ...baseLayout,
+                  xaxis: { ...(baseLayout.xaxis as object), range: extent.x, autorange: false },
+                  yaxis: { ...(baseLayout.yaxis as object), range: extent.y, autorange: false },
+                }
+              : baseLayout;
 
-              return (
-                <div style={{ display: "grid", gap: 12, minWidth: 0, width: "100%", flexBasis: "100%" }}>
-                  <ChartActions
-                    result={result}
-                    label={CHART_INFO[chart].label}
-                    fileName={selectedFile?.name ?? ""}
-                    sheet={sheet}
-                    spec={currentSpec()}
-                    onSendToChat={onSendToChat}
+            // The points that are drawn: the samples follow the eye button, and layers follow it too.
+            const drawn = allTraces.map((trace) =>
+              isSampleTrace(trace) ? { ...(trace as object), visible: showSamples } : trace,
+            );
+
+            return (
+              <div style={{ display: "grid", gap: 12, minWidth: 0, width: "100%" }}>
+                <ChartActions
+                  result={result}
+                  label={CHART_INFO[chart].label}
+                  fileName={selectedFile?.name ?? ""}
+                  sheet={sheet}
+                  spec={currentSpec()}
+                  onSendToChat={onSendToChat}
+                />
+
+                {result.warnings.map((note, index) => (
+                  <small key={index} style={{ color: "#d6a536" }}>
+                    {note}
+                  </small>
+                ))}
+
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "flex-end",
+                    alignItems: "center",
+                    gap: 8,
+                    marginBottom: 4,
+                  }}
+                >
+                  <small style={muted}>{showSamples ? "Samples shown" : "Samples hidden"}</small>
+                  <button
+                    type="button"
+                    onClick={() => setShowSamples((previous) => !previous)}
+                    aria-pressed={showSamples}
+                    title={showSamples ? "Hide sample points" : "Show sample points"}
+                    aria-label={showSamples ? "Hide sample points" : "Show sample points"}
+                    className="secondary-button"
+                    style={{ width: 34, height: 30, display: "grid", placeItems: "center", padding: 0, fontSize: 16 }}
+                  >
+                    {showSamples ? "👁" : "🚫"}
+                  </button>
+                </div>
+
+                <div style={{ width: "100%", minWidth: 0 }}>
+                  <Plot
+                    key="built"
+                    data={drawn}
+                    frames={shownFigure.frames ?? []}
+                    layout={layout}
+                    config={{
+                      responsive: true,
+                      displaylogo: false,
+                      displayModeBar: true,
+                      modeBarButtonsToRemove: ["lasso2d", "select2d"],
+                    }}
+                    useResizeHandler
+                    style={{ width: "100%" }}
                   />
+                </div>
 
-                  {result.warnings.map((note, index) => (
-                    <small key={index} style={{ color: "#d6a536" }}>
-                      {note}
-                    </small>
-                  ))}
+                <ExportChartBar
+                  data={drawn}
+                  layout={layout}
+                  frames={shownFigure.frames ?? []}
+                  defaultName={`${CHART_INFO[chart].label} chart`}
+                  layerTitles={layers.loaded.map((item) => item.title)}
+                  onSaved={() => setSavedVersion((value) => value + 1)}
+                  onSendToChat={onSendToChat}
+                />
 
+                {surfaceGrid && (
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => setThreeD(true)}
+                    style={{ padding: "6px 10px", fontSize: 12, justifySelf: "start" }}
+                  >
+                    3D view (Cesium)
+                  </button>
+                )}
+
+                {result.stats.length > 0 && (
                   <div
                     style={{
-                      display: "flex",
-                      justifyContent: "flex-end",
-                      alignItems: "center",
-                      gap: 8,
-                      marginBottom: 4,
+                      overflow: "auto",
+                      maxHeight: 320,
+                      border: "1px solid var(--border)",
+                      borderRadius: 10,
                     }}
                   >
-                    <small style={muted}>{showSamples ? "Samples shown" : "Samples hidden"}</small>
-                    <button
-                      type="button"
-                      onClick={() => setShowSamples((previous) => !previous)}
-                      aria-pressed={showSamples}
-                      title={showSamples ? "Hide sample points" : "Show sample points"}
-                      aria-label={showSamples ? "Hide sample points" : "Show sample points"}
-                      className="secondary-button"
-                      style={{
-                        width: 34,
-                        height: 30,
-                        display: "grid",
-                        placeItems: "center",
-                        padding: 0,
-                        fontSize: 16,
-                      }}
-                    >
-                      {showSamples ? "👁" : "🚫"}
-                    </button>
-                  </div>
-
-                  <div style={{ width: "100%", minWidth: 0 }}>
-                    <Plot
-                      key="built"
-                      data={drawn}
-                      frames={shownFigure.frames ?? []}
-                      layout={layout}
-                      config={{
-                        responsive: true,
-                        displaylogo: false,
-                        displayModeBar: true,
-                        modeBarButtonsToRemove: ["lasso2d", "select2d"],
-                      }}
-                      useResizeHandler
-                      style={{ width: "100%" }}
-                    />
-                  </div>
-
-                  <ExportChartBar
-                    data={drawn}
-                    layout={layout}
-                    frames={shownFigure.frames ?? []}
-                    defaultName={`${CHART_INFO[chart].label} chart`}
-                    layerTitles={layers.loaded.map((item) => item.title)}
-                    onSaved={() => setSavedVersion((value) => value + 1)}
-                    onSendToChat={onSendToChat}
-                  />
-                                    {surfaceGrid && (
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      onClick={() => setThreeD(true)}
-                      style={{ padding: "6px 10px", fontSize: 12, justifySelf: "start" }}
-                    >
-                      3D view (Cesium)
-                    </button>
-                  )}
-
-                  {result.stats.length > 0 && (
-                    <div
-                      style={{
-                        overflow: "auto",
-                        maxHeight: 320,
-                        border: "1px solid var(--border)",
-                        borderRadius: 10,
-                      }}
-                    >
-                      <table style={{ borderCollapse: "collapse", fontSize: 12, minWidth: "100%" }}>
-                        <thead>
-                          <tr>
+                    <table style={{ borderCollapse: "collapse", fontSize: 12, minWidth: "100%" }}>
+                      <thead>
+                        <tr>
+                          {statColumns.map((column) => (
+                            <th
+                              key={column}
+                              style={{
+                                padding: "6px 10px",
+                                textAlign: "left",
+                                borderBottom: "1px solid var(--border)",
+                                whiteSpace: "nowrap",
+                                position: "sticky",
+                                top: 0,
+                                background: "var(--surface)",
+                              }}
+                            >
+                              {column}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {result.stats.map((row, index) => (
+                          <tr key={index}>
                             {statColumns.map((column) => (
-                              <th
+                              <td
                                 key={column}
                                 style={{
                                   padding: "6px 10px",
-                                  textAlign: "left",
                                   borderBottom: "1px solid var(--border)",
                                   whiteSpace: "nowrap",
-                                  position: "sticky",
-                                  top: 0,
-                                  background: "var(--surface)",
                                 }}
                               >
-                                {column}
-                              </th>
+                                {row[column] ?? ""}
+                              </td>
                             ))}
                           </tr>
-                        </thead>
-                        <tbody>
-                          {result.stats.map((row, index) => (
-                            <tr key={index}>
-                              {statColumns.map((column) => (
-                                <td
-                                  key={column}
-                                  style={{
-                                    padding: "6px 10px",
-                                    borderBottom: "1px solid var(--border)",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {row[column] ?? ""}
-                                </td>
-                              ))}
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-          </div>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </>
       )}
 
@@ -1386,23 +1387,42 @@ export function ChartStudio({
         </div>
       )}
 
-      {/* OPENED SAVED CHART (modal, whatever chart is on screen) */}
+      {/* SAVED CHARTS (always visible, whatever chart is on screen) */}
 
-     
-      {openedChart?.kind === "figure" && (
-              <SavedLayers
+      <SavedLayers
         figureData={result?.figure.data ?? []}
         figureLayout={result?.figure.layout ?? {}}
         figureFrames={result?.figure.frames}
         chartType={chart}
         savedVersion={savedVersion}
-        onOpen={(layer) => {
-          if (layer.kind === "figure") setOpenedChart(layer);
-        }}
+        onOpen={openSavedChart}
         onModel={(layer) => setModelLayer(layer)}
         onDeleted={(id) => setActiveLayerIds((previous) => previous.filter((item) => item !== id))}
       />
+
+      {/* OPENED SAVED CHART: one modal only */}
+
+      {openedChart?.kind === "figure" && (
+        <OpenedChartModal
+          layer={openedChart}
+          loadedLayers={layers.loaded}
+          activeIds={activeLayerIds}
+          legend={legend}
+          dark={dark}
+          onClose={() => setOpenedChart(null)}
+          onAddLayer={addLayer}
+          onRemoveLayer={toggleLayer}
+          onSaved={() => setSavedVersion((value) => value + 1)}
+          onSendToChat={onSendToChat}
+        />
       )}
+
+      {/* 3D MODEL FROM A SAVED CHART */}
+
+      {modelLayer && <SavedModelModal layer={modelLayer} onClose={() => setModelLayer(null)} />}
+
+      {/* 3D VIEWER FOR THE BUILT CONTOUR */}
+
       {threeD && surfaceGrid && (
         <Cesium3DModal
           grid={surfaceGrid}
@@ -1411,20 +1431,6 @@ export function ChartStudio({
           onClose={() => setThreeD(false)}
         />
       )}
-      {/* SAVED CHARTS (always visible, whatever chart is on screen) */}
-
-            <SavedLayers
-        figureData={result?.figure.data ?? []}
-        figureLayout={result?.figure.layout ?? {}}
-        figureFrames={result?.figure.frames}
-        chartType={chart}
-        savedVersion={savedVersion}
-        onOpen={(layer) => {
-          if (layer.kind === "figure") setOpenedChart(layer);
-        }}
-        onModel={(layer) => setModelLayer(layer)}
-        onDeleted={(id) => setActiveLayerIds((previous) => previous.filter((item) => item !== id))}
-      />
 
       {/* DATA EXPLORER SIDE PANEL (hover over Load chat files, or click to pin) */}
 
