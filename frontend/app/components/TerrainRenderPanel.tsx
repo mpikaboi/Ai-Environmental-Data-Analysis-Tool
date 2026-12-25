@@ -1,10 +1,14 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentType, type MouseEvent as ReactMouseEvent } from "react";
 import { API_URL } from "../../lib/config";
 import { authFetch, formatApiError } from "../../lib/authFetch";
 import { inputStyle, messageOf, muted } from "./viewKit";
+import { SectionProfile, type SectionResult } from "./SectionProfile";
+
+/** A point on the surface: real coordinates in the grid, its height, and its place on the plot. */
+type SurfacePin = { x: number; y: number; height: number };
 
 export type TerrainGrid = { xs: number[]; ys: number[]; z: (number | null)[][] };
 
@@ -100,6 +104,9 @@ function prepareSurface(grid: TerrainGrid, exaggeration: number) {
   const scaledHeight = (value: number) => ((value - low) / span) * exaggeration;
 
   return {
+    x0,
+    y0,
+    span,
     x: grid.xs.map((value) => (value - x0) / span),
     y: grid.ys.map((value) => (value - y0) / span),
     z: grid.z.map((row) =>
@@ -168,6 +175,17 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
 
   const [showContours, setShowContours] = useState(true);
 
+  // Cross-section: the surface point under the cursor is tracked as you move, so right-click can use it.
+  const hoverRef = useRef<SurfacePin | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; pin: SurfacePin | null } | null>(null);
+  const [sectionStart, setSectionStart] = useState<SurfacePin | null>(null);
+  const [sectionEnd, setSectionEnd] = useState<SurfacePin | null>(null);
+  const [section, setSection] = useState<SectionResult | null>(null);
+  const [sectionBusy, setSectionBusy] = useState(false);
+  const [sectionError, setSectionError] = useState("");
+  // Which view is shown in this window: the 3D model or the section view (the 3D camera is kept either way).
+  const [activeView, setActiveView] = useState<"model" | "section">("model");
+
   // High-resolution image: its own rotation and tilt, changed by dragging the image or the sliders
   const [imageAzimuth, setImageAzimuth] = useState(0);
   const [imageTilt, setImageTilt] = useState(35);
@@ -234,8 +252,9 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
         },
         hovertemplate: "Elevation: %{customdata:.2f}<extra></extra>",
       },
+      ...sectionTraces(surface, sectionStart, sectionEnd),
     ];
-  }, [surface, lightAzimuth, lightElevation, showContours, dark]);
+  }, [surface, lightAzimuth, lightElevation, showContours, dark, sectionStart, sectionEnd]);
 
   const axisHidden = { showgrid: false, showticklabels: false, zeroline: false, showbackground: false, title: "" };
 
@@ -265,6 +284,104 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
     setNodes(300);
     setExaggeration(2);
     setAntiAlias(true);
+  }
+
+  /** Where a surface point sits on the plot (the plot uses scaled, exaggerated heights). */
+  function plotPoint(pin: SurfacePin) {
+    return {
+      x: (pin.x - surface.x0) / surface.span,
+      y: (pin.y - surface.y0) / surface.span,
+      z: ((pin.height - surface.low) / surface.span) * exaggeration,
+    };
+  }
+
+  function sectionTraces(_surface: typeof surface, start: SurfacePin | null, end: SurfacePin | null) {
+    const traces: Record<string, unknown>[] = [];
+    const points = [start, end].filter((pin): pin is SurfacePin => pin !== null);
+    if (points.length === 0) return traces;
+
+    const plotted = points.map(plotPoint);
+    traces.push({
+      type: "scatter3d",
+      mode: plotted.length === 2 ? "lines+markers+text" : "markers+text",
+      x: plotted.map((p) => p.x),
+      y: plotted.map((p) => p.y),
+      z: plotted.map((p) => p.z),
+      text: start && end ? ["A", "B"] : ["A"],
+      textposition: "top center",
+      textfont: { color: "#ffd166", size: 14 },
+      line: { color: "#ffd166", width: 6 },
+      marker: { size: 5, color: "#ffd166" },
+      hoverinfo: "skip",
+      showlegend: false,
+    });
+    return traces;
+  }
+
+  /** Tracks the surface point under the cursor. Plotly reports it while you move over the model. */
+  function handleHover(event: { points?: { x: number; y: number; customdata: number }[] }) {
+    const point = event.points?.[0];
+    if (!point) return;
+    hoverRef.current = {
+      x: surface.x0 + point.x * surface.span,
+      y: surface.y0 + point.y * surface.span,
+      height: point.customdata,
+    };
+  }
+
+  function handleContextMenu(event: ReactMouseEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const host = event.currentTarget.getBoundingClientRect();
+    setMenu({ x: event.clientX - host.left, y: event.clientY - host.top, pin: hoverRef.current });
+  }
+
+  function startSectionHere(pin: SurfacePin) {
+    setMenu(null);
+    setSectionStart(pin);
+    setSectionEnd(null);
+    setSection(null);
+    setSectionError("");
+    setActiveView("model");
+  }
+
+  async function endSectionHere(pin: SurfacePin) {
+    if (!sectionStart) return;
+    setMenu(null);
+    setSectionEnd(pin);
+    setSectionBusy(true);
+    setSectionError("");
+    try {
+      const response = await authFetch(`${API_URL}/geo3d/section`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          xs: grid.xs,
+          ys: grid.ys,
+          z: grid.z,
+          start_xy: [sectionStart.x, sectionStart.y],
+          end_xy: [pin.x, pin.y],
+          samples: 200,
+        }),
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(formatApiError(body?.detail, "The section could not be calculated."));
+      setSection(body as SectionResult);
+      setActiveView("section"); // the section view opens by itself once it is generated
+    } catch (failure) {
+      setSection(null);
+      setSectionError(messageOf(failure, "The section could not be calculated."));
+    } finally {
+      setSectionBusy(false);
+    }
+  }
+
+  function clearSection() {
+    setMenu(null);
+    setSectionStart(null);
+    setSectionEnd(null);
+    setSection(null);
+    setSectionError("");
+    setActiveView("model");
   }
 
   function resetInteractiveView() {
@@ -467,13 +584,117 @@ export function TerrainRenderPanel({ grid }: { grid: TerrainGrid }) {
             </button>
           </div>
 
-          <Plot
-            data={plotData}
-            layout={plotLayout}
-            config={{ responsive: true, displaylogo: false, scrollZoom: true }}
-            useResizeHandler
-            style={{ width: "100%" }}
-          />
+          {section && (
+            <div role="tablist" aria-label="Views" style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeView === "model"}
+                className={activeView === "model" ? "primary-button" : "secondary-button"}
+                onClick={() => setActiveView("model")}
+                style={{ fontSize: 12 }}
+              >
+                3D model
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeView === "section"}
+                className={activeView === "section" ? "primary-button" : "secondary-button"}
+                onClick={() => setActiveView("section")}
+                style={{ fontSize: 12 }}
+              >
+                Section view
+              </button>
+            </div>
+          )}
+
+          {/* The 3D model stays mounted when the section view is shown, so its camera is kept. */}
+          <div
+            style={{
+              position: "relative",
+              display: activeView === "model" ? "block" : "none",
+            }}
+            onContextMenu={handleContextMenu}
+            onClick={() => setMenu(null)}
+          >
+            <Plot
+              data={plotData}
+              layout={plotLayout}
+              config={{ responsive: true, displaylogo: false, scrollZoom: true }}
+              useResizeHandler
+              style={{ width: "100%" }}
+              onHover={handleHover}
+              onUnhover={() => {
+                hoverRef.current = null;
+              }}
+            />
+
+            {menu && (
+              <div
+                role="menu"
+                aria-label="Slice options"
+                onClick={(event) => event.stopPropagation()}
+                style={{
+                  position: "absolute",
+                  left: menu.x,
+                  top: menu.y,
+                  zIndex: 5,
+                  minWidth: 220,
+                  padding: 6,
+                  borderRadius: 8,
+                  border: "1px solid var(--border)",
+                  background: "var(--surface)",
+                  boxShadow: "var(--modal-shadow)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                }}
+              >
+                {!menu.pin && <small style={muted}>No model surface under the cursor.</small>}
+
+                {menu.pin && !sectionStart && (
+                  <button type="button" className="secondary-button" onClick={() => startSectionHere(menu.pin!)}>
+                    Slice: start section here
+                  </button>
+                )}
+
+                {menu.pin && sectionStart && !sectionEnd && (
+                  <>
+                    <button type="button" className="secondary-button" onClick={() => endSectionHere(menu.pin!)}>
+                      Slice: end section here
+                    </button>
+                    <button type="button" className="secondary-button" onClick={() => startSectionHere(menu.pin!)}>
+                      Restart section here
+                    </button>
+                  </>
+                )}
+
+                {menu.pin && sectionEnd && (
+                  <button type="button" className="secondary-button" onClick={() => startSectionHere(menu.pin!)}>
+                    New section from here
+                  </button>
+                )}
+
+                {sectionStart && (
+                  <button type="button" className="secondary-button" onClick={clearSection}>
+                    Clear section
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {sectionStart && !sectionEnd && (
+            <small style={muted}>Section started at A. Right-click another point on the model to finish the line.</small>
+          )}
+          {sectionBusy && <small style={muted}>Calculating the section…</small>}
+          {sectionError && (
+            <small role="alert" style={{ color: "#ff8a8a" }}>
+              {sectionError}
+            </small>
+          )}
+          {section && activeView === "section" && <SectionProfile result={section} onClose={clearSection} />}
 
           {/* HIGH-RESOLUTION IMAGE (server render, rotatable) */}
 

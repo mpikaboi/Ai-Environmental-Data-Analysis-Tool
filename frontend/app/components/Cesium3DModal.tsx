@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { API_URL } from "../../lib/config";
+import { SectionProfile, type SectionResult } from "./SectionProfile";
 import { authFetch, formatApiError } from "../../lib/authFetch";
 import { exportLayer } from "../../lib/chartStore";
 import { messageOf, muted } from "./viewKit";
@@ -194,6 +195,15 @@ export function Cesium3DModal({
   const [exportFormat, setExportFormat] = useState<"asc" | "grd">("asc");
   const [exportMessage, setExportMessage] = useState("");
 
+  // Cross-section (slice): right-click the model to set the start and end of a line.
+  type Pin = { lon: number; lat: number; height: number };
+  const [menu, setMenu] = useState<{ x: number; y: number; pin: Pin | null } | null>(null);
+  const [sectionStart, setSectionStart] = useState<Pin | null>(null);
+  const [sectionEnd, setSectionEnd] = useState<Pin | null>(null);
+  const [section, setSection] = useState<SectionResult | null>(null);
+  const [sectionBusy, setSectionBusy] = useState(false);
+  const [sectionError, setSectionError] = useState("");
+
   // Close with Escape, and stop the page behind from scrolling while the view is open.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -280,14 +290,23 @@ export function Cesium3DModal({
 
       const contours = new Cesium.CustomDataSource("Contours");
 
+      // Lift the contour lines a little above the surface so they never sit inside the mesh.
+      // Without this, the lines and the DEM fight for the same pixels and flicker while rotating.
+      const lift = Math.max((high - low) * 0.002, 0.5);
+
       for (const line of result.contours) {
         const [red, green, blue] = rampColour(fractionOf(line.level, low, high));
+        const colour = Cesium.Color.fromBytes(red, green, blue, 255);
+        const lifted = line.points.flatMap(([lon, lat, height]) => [lon, lat, height + lift]);
 
         contours.entities.add({
           polyline: {
-            positions: Cesium.Cartesian3.fromDegreesArrayHeights(line.points.flat()),
+            positions: Cesium.Cartesian3.fromDegreesArrayHeights(lifted),
             width: 1.6,
-            material: Cesium.Color.fromBytes(red, green, blue, 255),
+            arcType: Cesium.ArcType.NONE,
+            material: colour,
+            // Keep the lines visible when they are behind the surface from the current angle.
+            depthFailMaterial: colour,
           },
         });
       }
@@ -356,6 +375,116 @@ export function Cesium3DModal({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [terrainOn, status]);
+
+  /** Where on the model the user right-clicked, as longitude, latitude and height. */
+  function pickAt(clientX: number, clientY: number): Pin | null {
+    const { viewer, Cesium } = handles.current;
+    const host = hostRef.current;
+    if (!viewer || !Cesium || !host) return null;
+
+    const rect = host.getBoundingClientRect();
+    const screenPoint = new Cesium.Cartesian2(clientX - rect.left, clientY - rect.top);
+    const cartesian = viewer.scene.pickPosition(screenPoint);
+    if (!cartesian) return null;
+
+    const cartographic = Cesium.Cartographic.fromCartesian(cartesian);
+    return {
+      lon: Cesium.Math.toDegrees(cartographic.longitude),
+      lat: Cesium.Math.toDegrees(cartographic.latitude),
+      height: cartographic.height,
+    };
+  }
+
+  function drawSectionLine(start: Pin | null, end: Pin | null) {
+    const { viewer, Cesium } = handles.current;
+    if (!viewer || !Cesium) return;
+
+    viewer.entities.removeAll();
+    if (start) {
+      viewer.entities.add({
+        position: Cesium.Cartesian3.fromDegrees(start.lon, start.lat, start.height),
+        point: { pixelSize: 10, color: Cesium.Color.fromCssColorString("#39b9b2"), disableDepthTestDistance: Infinity },
+        label: { text: "A", font: "14px sans-serif", pixelOffset: new Cesium.Cartesian2(0, -18), disableDepthTestDistance: Infinity },
+      });
+    }
+    if (end) {
+      viewer.entities.add({
+        position: Cesium.Cartesian3.fromDegrees(end.lon, end.lat, end.height),
+        point: { pixelSize: 10, color: Cesium.Color.fromCssColorString("#ff8a8a"), disableDepthTestDistance: Infinity },
+        label: { text: "B", font: "14px sans-serif", pixelOffset: new Cesium.Cartesian2(0, -18), disableDepthTestDistance: Infinity },
+      });
+    }
+    if (start && end) {
+      viewer.entities.add({
+        polyline: {
+          positions: Cesium.Cartesian3.fromDegreesArrayHeights([start.lon, start.lat, start.height, end.lon, end.lat, end.height]),
+          width: 3,
+          material: Cesium.Color.fromCssColorString("#ffd166"),
+          depthFailMaterial: Cesium.Color.fromCssColorString("#ffd166"),
+        },
+      });
+    }
+  }
+
+  async function computeSection(start: Pin, end: Pin) {
+    setSectionBusy(true);
+    setSectionError("");
+    try {
+      const response = await authFetch(`${API_URL}/geo3d/section`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...grid,
+          epsg,
+          start: [start.lon, start.lat],
+          end: [end.lon, end.lat],
+          samples: 200,
+        }),
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(formatApiError(body?.detail, "The section could not be calculated."));
+      setSection(body as SectionResult);
+    } catch (failure) {
+      setSection(null);
+      setSectionError(messageOf(failure, "The section could not be calculated."));
+    } finally {
+      setSectionBusy(false);
+    }
+  }
+
+  function handleContextMenu(event: ReactMouseEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const host = hostRef.current;
+    if (!host) return;
+    const rect = host.getBoundingClientRect();
+    setMenu({ x: event.clientX - rect.left, y: event.clientY - rect.top, pin: pickAt(event.clientX, event.clientY) });
+  }
+
+  function startSectionHere(pin: Pin) {
+    setMenu(null);
+    setSectionStart(pin);
+    setSectionEnd(null);
+    setSection(null);
+    setSectionError("");
+    drawSectionLine(pin, null);
+  }
+
+  function endSectionHere(pin: Pin) {
+    if (!sectionStart) return;
+    setMenu(null);
+    setSectionEnd(pin);
+    drawSectionLine(sectionStart, pin);
+    computeSection(sectionStart, pin);
+  }
+
+  function clearSection() {
+    setMenu(null);
+    setSectionStart(null);
+    setSectionEnd(null);
+    setSection(null);
+    setSectionError("");
+    drawSectionLine(null, null);
+  }
 
   function resetView() {
     const { viewer, view, Cesium } = handles.current;
@@ -537,10 +666,75 @@ export function Cesium3DModal({
 
         {/* THE 3D VIEW: fixed height, so the panel below stays reachable by scrolling */}
 
-        <div
-          ref={hostRef}
-          style={{ flex: "0 0 auto", height: "min(60vh, 540px)", borderRadius: 10, overflow: "hidden" }}
-        />
+        <div style={{ position: "relative", flex: "0 0 auto" }}>
+          <div
+            ref={hostRef}
+            onContextMenu={handleContextMenu}
+            onClick={() => setMenu(null)}
+            style={{ height: "min(60vh, 540px)", borderRadius: 10, overflow: "hidden" }}
+          />
+
+          {menu && (
+            <div
+              role="menu"
+              aria-label="Section options"
+              onClick={(event) => event.stopPropagation()}
+              style={{
+                position: "absolute",
+                left: menu.x,
+                top: menu.y,
+                zIndex: 5,
+                minWidth: 220,
+                padding: 6,
+                borderRadius: 8,
+                border: "1px solid var(--border)",
+                background: "var(--surface)",
+                boxShadow: "var(--modal-shadow)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+              }}
+            >
+              {!menu.pin && <small style={muted}>No model surface under the cursor.</small>}
+
+              {menu.pin && !sectionStart && (
+                <button type="button" className="secondary-button" onClick={() => startSectionHere(menu.pin!)}>
+                  Slice: start section here
+                </button>
+              )}
+
+              {menu.pin && sectionStart && !sectionEnd && (
+                <>
+                  <button type="button" className="secondary-button" onClick={() => endSectionHere(menu.pin!)}>
+                    Slice: end section here
+                  </button>
+                  <button type="button" className="secondary-button" onClick={() => startSectionHere(menu.pin!)}>
+                    Restart section here
+                  </button>
+                </>
+              )}
+
+              {menu.pin && sectionEnd && (
+                <button type="button" className="secondary-button" onClick={() => startSectionHere(menu.pin!)}>
+                  New section from here
+                </button>
+              )}
+
+              {sectionStart && (
+                <button type="button" className="secondary-button" onClick={clearSection}>
+                  Clear section
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {(sectionStart && !sectionEnd) && (
+          <small style={muted}>Section started at A. Right-click another point on the model to finish the line.</small>
+        )}
+        {sectionBusy && <small style={muted}>Calculating the section…</small>}
+        {sectionError && <small role="alert" style={{ color: "#ff8a8a" }}>{sectionError}</small>}
+        {section && <SectionProfile result={section} onClose={clearSection} />}
 
         {status !== "ready" && (
           <small role={status === "error" ? "alert" : "status"} style={status === "error" ? { color: "#ff8a8a" } : muted}>

@@ -1,4 +1,4 @@
--- GeoAnalysis database schema
+ii-- GeoAnalysis database schema
 -- Paste this whole file into Supabase -> SQL Editor -> Run. Safe to re-run.
 --
 -- Model:
