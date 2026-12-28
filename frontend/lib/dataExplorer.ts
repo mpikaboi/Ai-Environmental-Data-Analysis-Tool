@@ -209,6 +209,8 @@ export type CoordinateCandidates = {
   northing_candidates: string[];
 };
 
+
+
 /** One borehole's table: its own position, and every other borehole with its distance, nearest first. */
 export type DistanceTable = {
   hole: string;

@@ -5,10 +5,10 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { dangerButton } from "./viewKit";
 import { LocationSearch, type PlaceResult } from "./LocationSearch";
+import { ION_TOKEN, loadCesium } from "../../lib/cesiumLoader";
+import { DemGridView } from "./DemGridView";
 
-const CESIUM_VERSION = "1.124.0";
-const CESIUM_CDN = `https://cdn.jsdelivr.net/npm/cesium@${CESIUM_VERSION}/Build/Cesium/`;
-const ION_TOKEN = process.env.NEXT_PUBLIC_CESIUM_ION_TOKEN ?? "";
+
 const SECTION_SAMPLES = 120;
 const EARTH_RADIUS_M = 6371008.8;
 const ACCENT = "#00f0c0";
@@ -182,34 +182,6 @@ async function buildProfile(Cesium: any, viewer: any, points: any[]) {
   return { distances, heights };
 }
 
-/** Loads Cesium from the CDN once, and reuses it on later visits. */
-function loadCesium(): Promise<any> {
-  const scope = window as any;
-
-  if (scope.Cesium) return Promise.resolve(scope.Cesium);
-
-  scope.CESIUM_BASE_URL = CESIUM_CDN;
-
-  if (!document.querySelector("link[data-cesium]")) {
-    const link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.href = `${CESIUM_CDN}Widgets/widgets.css`;
-    link.dataset.cesium = "true";
-    document.head.appendChild(link);
-  }
-
-  return new Promise((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = `${CESIUM_CDN}Cesium.js`;
-    script.async = true;
-    script.onload = () => {
-      if (ION_TOKEN) scope.Cesium.Ion.defaultAccessToken = ION_TOKEN;
-      resolve(scope.Cesium);
-    };
-    script.onerror = () => reject(new Error("Cesium could not be downloaded. Check your internet connection."));
-    document.head.appendChild(script);
-  });
-}
 
 /** The elevation profile drawn as a simple line chart. */
 function ProfileChart({ profile }: { profile: NonNullable<Profile> }) {
@@ -860,10 +832,12 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
 
       {profile && (
         <div style={{ ...card, gap: 8 }}>
+          
           <span style={smallLabel}>Elevation profile</span>
           <ProfileChart profile={profile} />
         </div>
       )}
+      <DemGridView />
     </div>
   );
 }
