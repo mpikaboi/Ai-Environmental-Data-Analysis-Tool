@@ -13,7 +13,7 @@ from hydrology import run_surface_drainage
 
 router = APIRouter(prefix="/hydrology", tags=["hydrology"])
 
-MAX_NODES = 40000
+MAX_NODES = 1_000_000
 
 
 class DrainageIn(BaseModel):

@@ -10,7 +10,7 @@ import math
 
 import numpy as np
 
-MAX_CELLS = 40_000
+MAX_CELLS = 1_000_000
 MAJOR_EVERY = 5
 
 

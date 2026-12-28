@@ -10,8 +10,8 @@ export type LonLatPoint = { lon: number; lat: number };
 /** Returns one height per point, or null where the source has no data. */
 export type Sampler = (points: LonLatPoint[]) => Promise<(number | null)[]>;
 
-export const SPACING_OPTIONS = [1, 2, 5, 10];
-export const MAX_GRID_NODES = 40000;
+export const SPACING_OPTIONS = [1, 2, 5, 10, 15, 20, 30];
+export const MAX_GRID_NODES = 1_000_000;
 const SAMPLE_BATCH = 1000;
 const MIN_VALID_M = -500;
 const MAX_VALID_M = 9000;
