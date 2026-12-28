@@ -15,6 +15,7 @@ from geo3d_render_routes import router as geo3d_render_router
 from hydrology_routes import router as hydrology_router
 from terrain_routes import router as terrain_router
 from dem_routes import router as dem_router
+from grid_export_routes import router as grid_export_router
 from geo3d_section_routes import router as geo3d_section_router
 import pandas as pd
 from defusedxml import ElementTree as SafeElementTree
@@ -65,6 +66,7 @@ app.include_router(geo3d_render_router)
 app.include_router(geo3d_model_router)
 app.include_router(hydrology_router)
 app.include_router(terrain_router)
+app.include_router(dem_router)
 app.include_router(dem_router)
 app.include_router(geo3d_section_router)
 

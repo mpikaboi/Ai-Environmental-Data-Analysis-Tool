@@ -2,8 +2,9 @@
 High-resolution terrain still images from a contour grid.
 
 Engines
-  matplotlib  CPU rendering. Works on any Windows machine.
-  pyvista     OpenGL rendering with anti-aliasing. Falls back to matplotlib if it cannot start.
+  matplotlib  CPU rendering. Works on any Windows machine. Draws boundary gaps.
+  pyvista     OpenGL rendering with anti-aliasing. Does not yet draw boundary gaps,
+              so grids with gaps are drawn with matplotlib.
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from scipy import ndimage
 from scipy.interpolate import RegularGridInterpolator
 
 COLOURMAPS = ("gist_earth", "terrain", "viridis", "magma", "cividis", "turbo")
@@ -55,7 +55,7 @@ class RenderResult:
 class Prepared:
     x: np.ndarray
     y: np.ndarray
-    z: np.ndarray
+    z: np.ndarray    # NaN where the boundary has no terrain
     low: float
     high: float
     note: str
@@ -80,8 +80,13 @@ def _validate(settings: RenderSettings) -> None:
         raise TerrainError("Zoom must be between 0.5 and 3.")
 
 
-def clean_grid(xs, ys, z) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Ascending X and Y axes and a complete grid. Blank cells take the value of the nearest real cell."""
+def clean_grid(xs, ys, z, fill_gaps: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Ascending X and Y axes and the height grid.
+
+    fill_gaps=True copies the nearest real value into blank cells (kept for other callers).
+    fill_gaps=False leaves blank cells as NaN, so cells outside the boundary stay empty.
+    """
     x = np.asarray(xs, dtype=float)
     y = np.asarray(ys, dtype=float)
     values = np.array(
@@ -101,18 +106,20 @@ def clean_grid(xs, ys, z) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if y[0] > y[-1]:
         y, values = y[::-1], values[::-1, :]
 
-    finite = np.isfinite(values)
+    if fill_gaps:
+        from scipy import ndimage
 
-    if not finite.all():
-        nearest = ndimage.distance_transform_edt(~finite, return_distances=False, return_indices=True)
-        values = values[tuple(nearest)]
+        finite = np.isfinite(values)
+        if not finite.all():
+            nearest = ndimage.distance_transform_edt(~finite, return_distances=False, return_indices=True)
+            values = values[tuple(nearest)]
 
     return x, y, values
 
 
 def _resample(x: np.ndarray, y: np.ndarray, values: np.ndarray, nodes: int):
-    """Interpolates the grid onto nodes × nodes evenly spaced points."""
-    interpolator = RegularGridInterpolator((y, x), values, method="linear")
+    """Interpolates the grid onto nodes × nodes evenly spaced points. Gaps stay NaN."""
+    interpolator = RegularGridInterpolator((y, x), values, method="linear", bounds_error=False, fill_value=np.nan)
     new_x = np.linspace(x[0], x[-1], nodes)
     new_y = np.linspace(y[0], y[-1], nodes)
     grid_y, grid_x = np.meshgrid(new_y, new_x, indexing="ij")
@@ -121,11 +128,15 @@ def _resample(x: np.ndarray, y: np.ndarray, values: np.ndarray, nodes: int):
 
 
 def _prepare(xs, ys, z, settings: RenderSettings, max_nodes: int) -> Prepared:
-    x, y, values = clean_grid(xs, ys, z)
+    x, y, values = clean_grid(xs, ys, z, fill_gaps=False)
     nodes = min(settings.nodes, max_nodes)
     note = f"Grid reduced to {nodes} nodes per side." if nodes < settings.nodes else ""
     px, py, pz = _resample(x, y, values, nodes)
-    return Prepared(px, py, pz, float(np.min(pz)), float(np.max(pz)), note)
+
+    if not np.isfinite(pz).any():
+        raise TerrainError("No heights fall inside the boundary, so there is nothing to draw.")
+
+    return Prepared(px, py, pz, float(np.nanmin(pz)), float(np.nanmax(pz)), note)
 
 
 def _light_direction(azimuth: float, elevation: float) -> np.ndarray:
@@ -148,17 +159,23 @@ def _draw_matplotlib(p: Prepared, settings: RenderSettings, width: int) -> bytes
     span_x = float(p.x[-1] - p.x[0]) or 1.0
     span_y = float(p.y[-1] - p.y[0]) or 1.0
 
+    # Cells outside the boundary: shade them with a placeholder, then make them transparent.
+    outside = ~np.isfinite(p.z)
+    z_for_shading = np.where(outside, p.low, p.z)
+
     light = LightSource(azdeg=settings.azimuth % 360.0, altdeg=settings.light_elevation)
     rgb = light.shade(
-        p.z,
+        z_for_shading,
         cmap=cmap,
         vmin=p.low,
         vmax=p.high,
         vert_exag=settings.exaggeration,
         blend_mode="soft",
     )
+    alpha = np.where(outside, 0.0, 1.0)
+    rgba = np.dstack([rgb[..., :3], alpha])
 
-    drawn = (p.z - p.low) * settings.exaggeration
+    drawn = np.ma.masked_array((p.z - p.low) * settings.exaggeration, mask=outside)
     box_height = relief * settings.exaggeration
 
     dpi = width / 16.0
@@ -176,7 +193,7 @@ def _draw_matplotlib(p: Prepared, settings: RenderSettings, width: int) -> bytes
         grid_x,
         grid_y,
         drawn,
-        facecolors=rgb,
+        facecolors=rgba,
         rstride=1,
         cstride=1,
         linewidth=0,
@@ -269,16 +286,23 @@ def render_terrain(xs, ys, z, settings: RenderSettings) -> RenderResult:
 
     if settings.engine == "pyvista":
         prepared = _prepare(xs, ys, z, settings, PYVISTA_MAX_NODES)
+
+        # PyVista does not draw boundary gaps yet. Use matplotlib so the shape is kept.
+        if not np.isfinite(prepared.z).all():
+            prepared = _prepare(xs, ys, z, settings, MATPLOTLIB_MAX_NODES)
+            png = _draw_matplotlib(prepared, settings, width)
+            note = "PyVista does not draw boundary gaps yet, so Matplotlib drew the image."
+            return RenderResult(data=png, engine="matplotlib", note=" ".join(item for item in (note, prepared.note) if item))
+
         try:
             png = _draw_pyvista(prepared, settings, width)
             return RenderResult(data=png, engine="pyvista", note=prepared.note)
         except Exception as error:
             # OpenGL support differs between machines, so fall back rather than fail.
             fallback = f"PyVista could not start ({type(error).__name__}), so Matplotlib drew the image."
-            notes = " ".join(item for item in (prepared.note, fallback) if item)
             prepared = _prepare(xs, ys, z, settings, MATPLOTLIB_MAX_NODES)
             png = _draw_matplotlib(prepared, settings, width)
-            return RenderResult(data=png, engine="matplotlib", note=" ".join(item for item in (notes, prepared.note) if item))
+            return RenderResult(data=png, engine="matplotlib", note=" ".join(item for item in (fallback, prepared.note) if item))
 
     prepared = _prepare(xs, ys, z, settings, MATPLOTLIB_MAX_NODES)
     png = _draw_matplotlib(prepared, settings, width)
