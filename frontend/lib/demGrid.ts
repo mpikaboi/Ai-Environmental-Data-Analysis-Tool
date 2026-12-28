@@ -13,6 +13,8 @@ export type Sampler = (points: LonLatPoint[]) => Promise<(number | null)[]>;
 export const SPACING_OPTIONS = [1, 2, 5, 10];
 export const MAX_GRID_NODES = 40000;
 const SAMPLE_BATCH = 1000;
+const MIN_VALID_M = -500;
+const MAX_VALID_M = 9000;
 const EARTH_RADIUS_M = 6371008.8;
 
 export type GridPoint = {
@@ -161,13 +163,21 @@ export async function generateDemGrid(
     const batch = pending.slice(start, start + SAMPLE_BATCH);
     const heights = await sampler(batch.map((item) => ({ lon: lonAt(item.col), lat: latAt(item.row) })));
 
-    batch.forEach((item, i) => {
-      elevations[item.row][item.col] = heights[i] ?? null;
+       batch.forEach((item, i) => {
+      const h = heights[i];
+      const valid = h !== null && h !== undefined && Number.isFinite(h) && h >= MIN_VALID_M && h <= MAX_VALID_M;
+      elevations[item.row][item.col] = valid ? h : null;
     });
 
     onProgress(Math.min(start + SAMPLE_BATCH, pending.length), pending.length);
   }
 
+
+    if (!elevations.some((row) => row.some((value) => value !== null))) {
+    throw new Error(
+      "No valid heights were found inside the boundary. Check the elevation source and that the boundary lies within its data.",
+    );
+  }
   const points: GridPoint[] = [];
   for (const item of pending) {
     const elevation = elevations[item.row][item.col];

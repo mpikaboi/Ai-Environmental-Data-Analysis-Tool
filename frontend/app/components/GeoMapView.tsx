@@ -294,7 +294,7 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
         selectionIndicator: true,
       });
 
-      viewer.scene.globe.depthTestAgainstTerrain = true;
+    
 
       if (ION_TOKEN) {
         try {
@@ -351,17 +351,20 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
   }, [ready, tool]);
 
   function pickPoint(position: any) {
-    const viewer = viewerRef.current;
-    let picked: any;
+  const viewer = viewerRef.current;
+  const Cesium = cesiumRef.current;
+  const scene = viewer.scene;
 
-    try {
-      picked = viewer.scene.pickPosition(position);
-    } catch {
-      picked = undefined;
-    }
-
-    return picked ?? viewer.camera.pickEllipsoid(position, viewer.scene.globe.ellipsoid);
+  // With real terrain, intersect the click ray with the terrain surface.
+  if (!(scene.terrainProvider instanceof Cesium.EllipsoidTerrainProvider)) {
+    const ray = viewer.camera.getPickRay(position);
+    const hit = scene.globe.pick(ray, scene);
+    if (hit) return hit;
   }
+
+  // Flat globe: intersect the click ray with the ellipsoid. Exact at any zoom.
+  return viewer.camera.pickEllipsoid(position, scene.globe.ellipsoid);
+}
 
   function removeEntities(list: any[]) {
     const viewer = viewerRef.current;

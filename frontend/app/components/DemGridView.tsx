@@ -17,6 +17,7 @@ import {
 import { SOURCE_OPTIONS, prepareSource, type SourceChoice, type SourceId } from "../../lib/elevationSources";
 import { dangerButton } from "./viewKit";
 import { DrainagePanel } from "./DrainagePanel";
+import { TopoMapView } from "./TopoMapView";
 
 const ACCENT = "#00f0c0";
 const ESRI_SATELLITE =
@@ -209,7 +210,6 @@ export function DemGridView() {
       });
     }
   }, [points, closed, ready]);
-
   // Draw the 3D elevation surface below the map.
   useEffect(() => {
     const node = plotRef.current;
@@ -220,6 +220,18 @@ export function DemGridView() {
     (async () => {
       const Plotly = (await import("plotly.js-dist-min")).default as any;
       if (cancelled) return;
+
+      const width = Math.max(...grid.xDistances, 1);
+      const depth = Math.max(...grid.yDistances, 1);
+      const minZ = grid.minElevation ?? 0;
+      const maxZ = grid.maxElevation ?? 1;
+      const relief = Math.max(maxZ - minZ, 1);
+
+      // Keep real horizontal proportions. Height is drawn at its true scale relative to width,
+      // clamped so a bad or very tall value cannot stretch the view across the screen.
+      const ratioX = 1;
+      const ratioY = Math.min(Math.max(depth / width, 0.1), 10);
+      const ratioZ = Math.min(Math.max(relief / width, 0.05), 1);
 
       Plotly.react(
         node,
@@ -240,11 +252,32 @@ export function DemGridView() {
           margin: { l: 0, r: 0, t: 20, b: 0 },
           paper_bgcolor: "rgba(0,0,0,0)",
           font: { color: "#cfd8dc" },
-          scene: {
-            xaxis: { title: { text: "Distance west to east (m)" } },
-            yaxis: { title: { text: "Distance south to north (m)" } },
-            zaxis: { title: { text: "Elevation (m)" } },
-            aspectmode: "data",
+                  scene: {
+            bgcolor: "rgba(0,0,0,0)",
+            xaxis: {
+              title: { text: "Distance west to east (m)" },
+              showbackground: false,
+              gridcolor: "rgba(160,180,190,0.25)",
+              color: "#cfd8dc",
+              zerolinecolor: "rgba(160,180,190,0.25)",
+            },
+            yaxis: {
+              title: { text: "Distance south to north (m)" },
+              showbackground: false,
+              gridcolor: "rgba(160,180,190,0.25)",
+              color: "#cfd8dc",
+              zerolinecolor: "rgba(160,180,190,0.25)",
+            },
+            zaxis: {
+              title: { text: "Elevation (m)" },
+              range: [minZ - relief * 0.05, maxZ + relief * 0.05],
+              showbackground: false,
+              gridcolor: "rgba(160,180,190,0.25)",
+              color: "#cfd8dc",
+              zerolinecolor: "rgba(160,180,190,0.25)",
+            },
+            aspectmode: "manual",
+            aspectratio: { x: ratioX, y: ratioY, z: ratioZ },
           },
         },
         { responsive: true, displaylogo: false },
@@ -556,6 +589,7 @@ export function DemGridView() {
           </div>
 
           <div ref={plotRef} style={{ width: "100%", border: "1px solid var(--border)", borderRadius: 12 }} />
+          <TopoMapView grid={grid} />
           <DrainagePanel grid={grid} />
 
           <div>
