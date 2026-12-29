@@ -40,6 +40,19 @@ def _layout(ring: list[tuple[float, float]], spacing: float):
     return kx, ky, xy, float(min_x), float(min_y), rows, cols
 
 
+def _pixel_indexes(src, lons: np.ndarray, lats: np.ndarray):
+    """Row and column of each lon/lat in the raster, computed from the affine transform.
+
+    Works on whole arrays, so it does not depend on the return type of rasterio's index().
+    """
+    inverse = ~src.transform
+    x = np.asarray(lons, dtype=float)
+    y = np.asarray(lats, dtype=float)
+    cols = np.floor(inverse.a * x + inverse.b * y + inverse.c).astype(np.int64)
+    rows = np.floor(inverse.d * x + inverse.e * y + inverse.f).astype(np.int64)
+    return rows, cols
+
+
 def _sample(lons: np.ndarray, lats: np.ndarray, notes: list[str]) -> np.ndarray:
     """Height at each (lon, lat). NaN where no tile or no data exists."""
     import rasterio
@@ -58,9 +71,7 @@ def _sample(lons: np.ndarray, lats: np.ndarray, notes: list[str]) -> np.ndarray:
 
         try:
             with rasterio.open(f"/vsicurl/{tile_url(lat_floor, lon_floor)}") as src:
-                rows, cols = src.index(lons[members], lats[members])
-                rows = np.asarray(rows)
-                cols = np.asarray(cols)
+                rows, cols = _pixel_indexes(src, lons[members], lats[members])
 
                 inside = (rows >= 0) & (rows < src.height) & (cols >= 0) & (cols < src.width)
                 if not inside.any():

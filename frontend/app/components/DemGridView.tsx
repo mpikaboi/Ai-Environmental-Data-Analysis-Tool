@@ -19,6 +19,16 @@ import { dangerButton } from "./viewKit";
 import { DrainagePanel } from "./DrainagePanel";
 import { DemSurface3D } from "./DemSurface3D";
 import { TopoMapView } from "./TopoMapView";
+import { KmlLayerList } from "./KmlLayerList";
+
+export type SharedKmlLayer = {
+  id: string;
+  name: string;
+  file: File;
+  source: any;
+  visibleFirst: boolean;
+  visibleTerrain: boolean;
+};
 
 const ACCENT = "#00f0c0";
 const ESRI_SATELLITE =
@@ -64,12 +74,22 @@ function fmtElev(value: number | null) {
   return value === null ? "–" : `${value.toFixed(1)} m`;
 }
 
-export function DemGridView() {
+type DemGridViewProps = {
+  layers: SharedKmlLayer[];
+  onToggleTerrainLayer: (id: string) => void;
+  onZoomLayer: (layer: SharedKmlLayer) => void;
+  onRemoveLayer: (layer: SharedKmlLayer) => void;
+};
+
+export function DemGridView({ layers, onToggleTerrainLayer, onZoomLayer, onRemoveLayer }: DemGridViewProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<any>(null);
   const cesiumRef = useRef<any>(null);
   const pointsRef = useRef<LonLat[]>([]);
   const aliveRef = useRef(true);
+  const layersRef = useRef<SharedKmlLayer[]>([]);
+  const kmlSourcesRef = useRef<Map<string, any>>(new Map());
+  const kmlLoadingRef = useRef<Set<string>>(new Set());
 
   const [ready, setReady] = useState(false);
   const [drawing, setDrawing] = useState(false);
@@ -77,7 +97,7 @@ export function DemGridView() {
   const [closed, setClosed] = useState(false);
   const [spacing, setSpacing] = useState<number>(5);
 
-  const [sourceId, setSourceId] = useState<SourceId>("world");
+  const [sourceId, setSourceId] = useState<SourceId>("copernicus");
   const [assetId, setAssetId] = useState("");
   const [gridFile, setGridFile] = useState<AscGrid | null>(null);
 
@@ -89,6 +109,11 @@ export function DemGridView() {
   const nodeEstimate = closed ? countGridNodes(points, spacing) : 0;
   const tooMany = nodeEstimate > MAX_GRID_NODES;
   const sourceDetail = SOURCE_OPTIONS.find((s) => s.id === sourceId)?.detail ?? "";
+
+  // Keep a current copy of the layers for async loads.
+  useEffect(() => {
+    layersRef.current = layers;
+  }, [layers]);
 
   // Create the map once, on the client. The terrain is set when you generate.
   useEffect(() => {
@@ -135,8 +160,59 @@ export function DemGridView() {
       viewerRef.current?.destroy();
       viewerRef.current = null;
       cesiumRef.current = null;
+      kmlSourcesRef.current.clear();
+      kmlLoadingRef.current.clear();
     };
   }, []);
+
+  // Show the shared KML layers ticked for the lower globe. Each file loads once, the first time it is ticked.
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    const Cesium = cesiumRef.current;
+    if (!ready || !viewer || !Cesium) return;
+
+    const present = new Set(layers.map((layer) => layer.id));
+
+    for (const [id, source] of Array.from(kmlSourcesRef.current.entries())) {
+      if (!present.has(id)) {
+        viewer.dataSources.remove(source, true);
+        kmlSourcesRef.current.delete(id);
+      }
+    }
+
+    for (const layer of layers) {
+      const existing = kmlSourcesRef.current.get(layer.id);
+
+      if (existing) {
+        existing.show = layer.visibleTerrain;
+        continue;
+      }
+
+      if (!layer.visibleTerrain || kmlLoadingRef.current.has(layer.id)) continue;
+
+      kmlLoadingRef.current.add(layer.id);
+
+      Cesium.KmlDataSource.load(layer.file, {
+        camera: viewer.scene.camera,
+        canvas: viewer.scene.canvas,
+        clampToGround: true,
+      })
+        .then(async (source: any) => {
+          kmlLoadingRef.current.delete(layer.id);
+
+          const current = layersRef.current.find((item) => item.id === layer.id);
+          if (!aliveRef.current || !current) return;
+
+          await viewer.dataSources.add(source);
+          source.show = current.visibleTerrain;
+          kmlSourcesRef.current.set(layer.id, source);
+        })
+        .catch(() => {
+          kmlLoadingRef.current.delete(layer.id);
+          if (aliveRef.current) setError(`${layer.name} could not be shown on the lower globe.`);
+        });
+    }
+  }, [layers, ready]);
 
   // While drawing, each click adds a corner of the boundary.
   useEffect(() => {
@@ -210,7 +286,6 @@ export function DemGridView() {
       });
     }
   }, [points, closed, ready]);
- 
 
   function startBoundary() {
     pointsRef.current = [];
@@ -265,6 +340,7 @@ export function DemGridView() {
   }
 
   function buildChoice(): SourceChoice | string {
+    if (sourceId === "copernicus") return { id: "copernicus", ring: points, spacing };
     if (sourceId === "world") return { id: "world" };
     if (sourceId === "flat") return { id: "flat" };
     if (sourceId === "ion") return { id: "ion", assetId: Number(assetId) };
@@ -328,6 +404,119 @@ export function DemGridView() {
     URL.revokeObjectURL(url);
   }
 
+  // Elevation source block, full width under the map row.
+  const elevationBlock = (
+    <div style={{ ...card, gap: 10, alignContent: "start" }}>
+      <span style={smallLabel}>Elevation source</span>
+
+      <select
+        value={sourceId}
+        disabled={busy}
+        onChange={(event) => {
+          setSourceId(event.target.value as SourceId);
+          setGrid(null);
+          setError("");
+        }}
+        style={field}
+      >
+        {SOURCE_OPTIONS.map((option) => (
+          <option key={option.id} value={option.id}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+
+      <p style={hint}>{sourceDetail}</p>
+
+      {sourceId === "ion" && (
+        <label style={{ display: "grid", gap: 4 }}>
+          Cesium ion asset ID
+          <input
+            value={assetId}
+            onChange={(event) => setAssetId(event.target.value.replace(/\D/g, ""))}
+            placeholder="e.g. 1234567"
+            inputMode="numeric"
+            style={field}
+          />
+        </label>
+      )}
+
+      {sourceId === "grid" && (
+        <div style={{ display: "grid", gap: 6 }}>
+          <input
+            type="file"
+            accept=".asc,.txt"
+            disabled={busy}
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) void loadGridFile(file);
+              event.target.value = "";
+            }}
+            style={{ fontSize: 12 }}
+          />
+          {gridFile && (
+            <small style={{ color: "var(--muted)" }}>
+              {gridFile.name}: {gridFile.ncols} × {gridFile.nrows} cells, about {gridFile.cell.toFixed(6)}° each
+            </small>
+          )}
+          <small style={{ color: "var(--muted)" }}>
+            Heights are read from this file as they are. Cesium does not sample it, so the 3D map still shows Cesium terrain.
+          </small>
+        </div>
+      )}
+    </div>
+  );
+
+  // Grid spacing and Generate, in the same row as the map.
+  const gridSpacingBlock = (
+    <div style={{ ...card, gap: 10, alignContent: "start" }}>
+      <span style={smallLabel}>Grid spacing</span>
+
+      <select
+        value={spacing}
+        onChange={(event) => {
+          setSpacing(Number(event.target.value));
+          setGrid(null);
+        }}
+        disabled={busy}
+        style={field}
+      >
+        {SPACING_OPTIONS.map((m) => (
+          <option key={m} value={m}>
+            {m} m
+          </option>
+        ))}
+      </select>
+
+      <button
+        type="button"
+        className="primary-button"
+        style={smallButton}
+        onClick={generate}
+        disabled={!closed || busy || tooMany}
+      >
+        {busy ? "Sampling elevations…" : "Generate grid and 3D model"}
+      </button>
+
+      {closed && (
+        <small style={{ color: tooMany ? "#ff8a8a" : "var(--muted)" }}>
+          About {nodeEstimate.toLocaleString()} grid points in the boundary box (limit {MAX_GRID_NODES.toLocaleString()}).
+          {` Area ${fmtArea(ringAreaM2(points))}.`}
+        </small>
+      )}
+
+      {busy && progress && (
+        <small style={{ color: "var(--muted)" }}>
+          Sampling elevations: {progress.done.toLocaleString()} of {progress.total.toLocaleString()} points
+        </small>
+      )}
+
+      {!ION_TOKEN && (sourceId === "world" || sourceId === "ion") && (
+        <p style={hint}>No Cesium token is set (NEXT_PUBLIC_CESIUM_ION_TOKEN). Choose Copernicus GLO-30 or an uploaded grid.</p>
+      )}
+    </div>
+  );
+
   return (
     <section style={{ display: "grid", gap: 12 }}>
       <div>
@@ -337,6 +526,7 @@ export function DemGridView() {
         </p>
       </div>
 
+      {/* Row 1: boundary tools, with the shared KML layers on the same line. */}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
         <button
           type="button"
@@ -359,120 +549,36 @@ export function DemGridView() {
         <span style={{ fontSize: 12, color: "var(--muted)" }}>
           {drawing ? `${points.length} corner${points.length === 1 ? "" : "s"}` : closed ? "Boundary set" : ""}
         </span>
+
+        <div style={{ marginLeft: "auto", minWidth: 0 }}>
+          <KmlLayerList
+            layers={layers}
+            onToggle={onToggleTerrainLayer}
+            onZoom={onZoomLayer}
+            onRemove={onRemoveLayer}
+          />
+        </div>
       </div>
 
+      {/* Row 2: the boundary map, with grid spacing and Generate on the same plane. */}
       <div
-        ref={hostRef}
-        style={{ height: 460, borderRadius: 12, overflow: "hidden", border: "1px solid var(--border)", minWidth: 0 }}
-      />
-
-      <div style={{ ...card, gap: 10 }}>
-        <span style={smallLabel}>Elevation source</span>
-
-        <select
-          value={sourceId}
-          disabled={busy}
-          onChange={(event) => {
-            setSourceId(event.target.value as SourceId);
-            setGrid(null);
-            setError("");
-          }}
-          style={field}
-        >
-          {SOURCE_OPTIONS.map((option) => (
-            <option key={option.id} value={option.id}>
-              {option.label}
-            </option>
-          ))}
-        </select>
-
-        <p style={hint}>{sourceDetail}</p>
-
-        {sourceId === "ion" && (
-          <label style={{ display: "grid", gap: 4 }}>
-            Cesium ion asset ID
-            <input
-              value={assetId}
-              onChange={(event) => setAssetId(event.target.value.replace(/\D/g, ""))}
-              placeholder="e.g. 1234567"
-              inputMode="numeric"
-              style={field}
-            />
-          </label>
-        )}
-
-        {sourceId === "grid" && (
-          <div style={{ display: "grid", gap: 6 }}>
-            <input
-              type="file"
-              accept=".asc,.txt"
-              disabled={busy}
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (file) void loadGridFile(file);
-                event.target.value = "";
-              }}
-              style={{ fontSize: 12 }}
-            />
-            {gridFile && (
-              <small style={{ color: "var(--muted)" }}>
-                {gridFile.name}: {gridFile.ncols} × {gridFile.nrows} cells, about {gridFile.cell.toFixed(6)}° each
-              </small>
-            )}
-            <small style={{ color: "var(--muted)" }}>
-              Heights are read from this file. Cesium does not sample it, so the 3D map still shows Cesium terrain.
-            </small>
-          </div>
-        )}
+        style={{
+          display: "grid",
+          gridTemplateColumns: "minmax(0, 1fr) 260px",
+          gap: 12,
+          alignItems: "start",
+          minWidth: 0,
+        }}
+      >
+        <div
+          ref={hostRef}
+          style={{ height: 460, borderRadius: 12, overflow: "hidden", border: "1px solid var(--border)", minWidth: 0 }}
+        />
+        {gridSpacingBlock}
       </div>
 
-      <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap" }}>
-        <label style={{ fontSize: 12, display: "grid", gap: 4 }}>
-          Grid spacing
-          <select
-            value={spacing}
-            onChange={(event) => {
-              setSpacing(Number(event.target.value));
-              setGrid(null);
-            }}
-            disabled={busy}
-            style={field}
-          >
-            {SPACING_OPTIONS.map((m) => (
-              <option key={m} value={m}>
-                {m} m
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <button
-          type="button"
-          className="primary-button"
-          style={smallButton}
-          onClick={generate}
-          disabled={!closed || busy || tooMany}
-        >
-          {busy ? "Sampling elevations…" : "Generate grid and 3D model"}
-        </button>
-
-        {closed && (
-          <small style={{ color: tooMany ? "#ff8a8a" : "var(--muted)" }}>
-            About {nodeEstimate.toLocaleString()} grid points in the boundary box (limit {MAX_GRID_NODES.toLocaleString()}).
-            {` Area ${fmtArea(ringAreaM2(points))}.`}
-          </small>
-        )}
-      </div>
-
-      {busy && progress && (
-        <small style={{ color: "var(--muted)" }}>
-          Sampling elevations: {progress.done.toLocaleString()} of {progress.total.toLocaleString()} points
-        </small>
-      )}
-
-      {!ION_TOKEN && sourceId !== "grid" && (
-        <p style={hint}>No Cesium token is set (NEXT_PUBLIC_CESIUM_ION_TOKEN). Use the uploaded grid or flat source.</p>
-      )}
+      {/* Row 3: elevation source. */}
+      {elevationBlock}
 
       {error && (
         <div className="inline-error" role="alert">
@@ -482,7 +588,8 @@ export function DemGridView() {
 
       {grid && (
         <>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10 }}>
+          {/* Row 4: the statistics, with the 3D terrain viewer directly below them. */}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
             <div style={card}>
               <span style={smallLabel}>Area</span>
               <strong>{fmtArea(grid.areaM2)}</strong>
@@ -510,6 +617,7 @@ export function DemGridView() {
           </div>
 
           <DemSurface3D grid={grid} />
+
           <TopoMapView grid={grid} />
           <DrainagePanel grid={grid} />
 

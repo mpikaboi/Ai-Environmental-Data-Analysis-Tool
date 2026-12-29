@@ -6,8 +6,7 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { dangerButton } from "./viewKit";
 import { LocationSearch, type PlaceResult } from "./LocationSearch";
 import { ION_TOKEN, loadCesium } from "../../lib/cesiumLoader";
-import { DemGridView } from "./DemGridView";
-
+import { DemGridView, type SharedKmlLayer } from "./DemGridView";
 
 const SECTION_SAMPLES = 120;
 const EARTH_RADIUS_M = 6371008.8;
@@ -15,7 +14,7 @@ const ACCENT = "#00f0c0";
 
 type Tool = "none" | "coords" | "distance" | "area" | "section";
 type BaseKey = "satellite" | "streets";
-type DataLayer = { id: string; name: string; file: File; source: any; visible: boolean };
+type DataLayer = SharedKmlLayer;
 type Readout = { title: string; lines: string[] } | null;
 type Profile = { distances: number[]; heights: number[] } | null;
 
@@ -182,7 +181,6 @@ async function buildProfile(Cesium: any, viewer: any, points: any[]) {
   return { distances, heights };
 }
 
-
 /** The elevation profile drawn as a simple line chart. */
 function ProfileChart({ profile }: { profile: NonNullable<Profile> }) {
   const width = 640;
@@ -294,8 +292,6 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
         selectionIndicator: true,
       });
 
-    
-
       if (ION_TOKEN) {
         try {
           viewer.terrainProvider = await Cesium.createWorldTerrainAsync();
@@ -351,20 +347,20 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
   }, [ready, tool]);
 
   function pickPoint(position: any) {
-  const viewer = viewerRef.current;
-  const Cesium = cesiumRef.current;
-  const scene = viewer.scene;
+    const viewer = viewerRef.current;
+    const Cesium = cesiumRef.current;
+    const scene = viewer.scene;
 
-  // With real terrain, intersect the click ray with the terrain surface.
-  if (!(scene.terrainProvider instanceof Cesium.EllipsoidTerrainProvider)) {
-    const ray = viewer.camera.getPickRay(position);
-    const hit = scene.globe.pick(ray, scene);
-    if (hit) return hit;
+    // With real terrain, intersect the click ray with the terrain surface.
+    if (!(scene.terrainProvider instanceof Cesium.EllipsoidTerrainProvider)) {
+      const ray = viewer.camera.getPickRay(position);
+      const hit = scene.globe.pick(ray, scene);
+      if (hit) return hit;
+    }
+
+    // Flat globe: intersect the click ray with the ellipsoid. Exact at any zoom.
+    return viewer.camera.pickEllipsoid(position, scene.globe.ellipsoid);
   }
-
-  // Flat globe: intersect the click ray with the ellipsoid. Exact at any zoom.
-  return viewer.camera.pickEllipsoid(position, scene.globe.ellipsoid);
-}
 
   function removeEntities(list: any[]) {
     const viewer = viewerRef.current;
@@ -615,7 +611,14 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
 
       setLayers((previous) => [
         ...previous,
-        { id: `${Date.now()}-${Math.random()}`, name: file.name, file, source, visible: true },
+        {
+          id: `${Date.now()}-${Math.random()}`,
+          name: file.name,
+          file,
+          source,
+          visibleFirst: true,
+          visibleTerrain: true,
+        },
       ]);
 
       viewer.flyTo(source);
@@ -626,10 +629,15 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
     }
   }
 
-  function toggleLayer(layer: DataLayer) {
-    layer.source.show = !layer.visible;
+  function toggleFirstGlobeLayer(layer: DataLayer) {
+    const visibleFirst = !layer.visibleFirst;
+    layer.source.show = visibleFirst;
+    setLayers((previous) => previous.map((item) => (item.id === layer.id ? { ...item, visibleFirst } : item)));
+  }
+
+  function toggleTerrainGlobeLayer(id: string) {
     setLayers((previous) =>
-      previous.map((item) => (item.id === layer.id ? { ...item, visible: !item.visible } : item)),
+      previous.map((item) => (item.id === id ? { ...item, visibleTerrain: !item.visibleTerrain } : item)),
     );
   }
 
@@ -806,9 +814,12 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
             <p style={{ ...hintText, margin: 0 }}>Attach a KML or KMZ file to add a layer to the map.</p>
           ) : (
             layers.map((layer) => (
-              <div key={layer.id} style={{ display: "grid", gap: 8, padding: 8, border: "1px solid var(--border)", borderRadius: 8 }}>
+              <div
+                key={layer.id}
+                style={{ display: "grid", gap: 8, padding: 8, border: "1px solid var(--border)", borderRadius: 8 }}
+              >
                 <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, minWidth: 0 }}>
-                  <input type="checkbox" checked={layer.visible} onChange={() => toggleLayer(layer)} />
+                  <input type="checkbox" checked={layer.visibleFirst} onChange={() => toggleFirstGlobeLayer(layer)} />
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{layer.name}</span>
                 </label>
 
@@ -823,7 +834,11 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
                     </button>
                   )}
 
-                  <button className="secondary-button" style={{ ...smallButton, ...dangerButton }} onClick={() => removeLayer(layer)}>
+                  <button
+                    className="secondary-button"
+                    style={{ ...smallButton, ...dangerButton }}
+                    onClick={() => removeLayer(layer)}
+                  >
                     Remove
                   </button>
                 </div>
@@ -835,12 +850,17 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
 
       {profile && (
         <div style={{ ...card, gap: 8 }}>
-          
           <span style={smallLabel}>Elevation profile</span>
           <ProfileChart profile={profile} />
         </div>
       )}
-      <DemGridView />
+
+      <DemGridView
+        layers={layers}
+        onToggleTerrainLayer={toggleTerrainGlobeLayer}
+        onZoomLayer={zoomTo}
+        onRemoveLayer={removeLayer}
+      />
     </div>
   );
 }
