@@ -19,6 +19,7 @@ Kept in one module on purpose:
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import os
 import re
@@ -51,7 +52,9 @@ _CACHE_SIZE = 3
 
 def is_table(filename: str) -> bool:
     return Path(filename).suffix.lower() in TABLE_EXTENSIONS
-
+def content_key(content: bytes) -> tuple:
+    """A fingerprint of the file bytes, used as the cache key for parsed tables."""
+    return (hashlib.sha256(content).hexdigest(), len(content))
 
 # ------------------------------------------------------------------- reading
 

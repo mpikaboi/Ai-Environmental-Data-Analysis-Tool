@@ -4,6 +4,7 @@ import { useState } from "react";
 import type { CSSProperties, FormEvent, ReactNode } from "react";
 import { getSupabase } from "../../lib/supabase";
 import { ThemeToggle } from "./ThemeToggle";
+import { WELCOME_BACKGROUND } from "../../lib/welcomeBackground";
 
 type Tab = "signin" | "signup" | "forgot";
 
@@ -72,6 +73,7 @@ function Shell({ children }: { children: ReactNode }) {
   return (
     <main
       style={{
+        ...WELCOME_BACKGROUND,
         position: "fixed",
         inset: 0,
         overflowY: "auto",

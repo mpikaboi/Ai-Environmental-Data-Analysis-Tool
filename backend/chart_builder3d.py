@@ -1,27 +1,15 @@
-"""
-Phase 2: 3D scatter, 3D surface, 3D mesh, 2D contour, colour scales and camera presets.
-
-Contours and surfaces are gridded the way geological software does it:
-  - kriging (default): ordinary kriging with a variogram model. Honours every sample exactly
-    (with nugget 0) and uses the spatial correlation of the data to fill the grid.
-  - variogram "auto" (default): the spatial correlation is measured from your data, four models
-    are fitted to it, and the model with the lowest leave-one-out error is used.
-  - idw: inverse distance weighting. Exact at samples, smoother than linear.
-  - linear: a triangulated surface through the samples.
-
-Contour intervals are set by the user in the units of the Z column. The smallest allowed
-interval is MIN_CONTOUR_INTERVAL and the number of levels is capped at MAX_CONTOUR_LEVELS.
-Python does every calculation; the browser only draws the returned figure.
-"""
 
 from __future__ import annotations
 
 import json
 import math
+import re
+
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.colors import get_colorscale, hex_to_rgb
 from scipy.interpolate import LinearNDInterpolator
 from scipy.spatial import Delaunay
 
@@ -46,9 +34,8 @@ LOO_LIMIT = 150
 
 COLOUR_SCALES = {
     "Viridis", "Plasma", "Cividis", "Inferno", "Magma", "Turbo",
-    "RdBu", "Earth", "Blues", "Greens", "Jet", "Hot",
+    "RdBu", "Earth", "Blues", "Greens", "Jet", "Hot", "Grayscale",
 }
-
 CAMERAS = {
     "isometric": dict(x=1.6, y=1.6, z=1.0),
     "top": dict(x=0.0, y=0.0, z=2.4),
@@ -56,15 +43,39 @@ CAMERAS = {
     "side": dict(x=2.4, y=0.0, z=0.4),
 }
 
+def grayscale_scale(dark: bool) -> list:
+    """
+    A full grey spectrum so each contour band gets its own shade.
+    Light view: black through mid grey to light grey.
+    Dark view: dark grey through mid grey to white.
+    The background stays transparent, as with the other colour scales.
+    """
+    if dark:
+        return [
+            [0.00, "#3a4248"],
+            [0.25, "#5f6b73"],
+            [0.50, "#8f9aa2"],
+            [0.75, "#c4cdd3"],
+            [1.00, "#ffffff"],
+        ]
+    return [
+        [0.00, "#000000"],
+        [0.25, "#3c3c3c"],
+        [0.50, "#7a7a7a"],
+        [0.75, "#b5b5b5"],
+        [1.00, "#e6e6e6"],
+    ]
 
-def colour_scale_name(spec: dict) -> str:
+def colour_scale_name(spec: dict):
     name = spec.get("colourscale") or "Viridis"
+
+    if name == "Grayscale":
+        return grayscale_scale(spec.get("theme") == "dark")
 
     if name not in COLOUR_SCALES:
         raise ValueError("Choose a colour scale from the list.")
 
     return name
-
 
 def xyz_data(frame: pd.DataFrame, spec: dict):
     """The X, Y and Z columns as numbers, with rows that have a blank in any of them removed."""
@@ -460,6 +471,42 @@ def gridding_options(spec: dict) -> dict:
     keys = ("gridding", "variogram", "nugget", "slope", "sill", "range", "neighbours", "blank_outside", "grid_nodes", "power")
     return {key: spec[key] for key in keys if spec.get(key) not in (None, "")}
 
+def _to_rgb(colour: str) -> tuple:
+    """A Plotly colour string (rgb(...) or #hex) as three numbers from 0 to 255."""
+    if colour.startswith("#"):
+        return tuple(float(v) for v in hex_to_rgb(colour))
+    return tuple(float(v) for v in re.findall(r"[\d.]+", colour)[:3])
+
+
+def _readable(rgb: tuple, dark: bool) -> str:
+    """
+    Keeps a colour visible against the background. On a light background, very light colours are
+    darkened. On a dark background, very dark colours are lightened. Mid-tones are left unchanged.
+    """
+    r, g, b = rgb
+    brightness = 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    if not dark and brightness > 150:
+        amount = min(0.75, (brightness - 150) / 105 * 0.75)
+        r, g, b = (c * (1 - amount) + ink * amount for c, ink in zip((r, g, b), (20, 30, 36)))
+    elif dark and brightness < 110:
+        amount = min(0.75, (110 - brightness) / 110 * 0.75)
+        r, g, b = (c * (1 - amount) + ink * amount for c, ink in zip((r, g, b), (230, 236, 240)))
+
+    return f"rgb({r:.0f},{g:.0f},{b:.0f})"
+
+
+def contour_colours(spec: dict) -> list:
+    """The chosen colour scale as stops that stay visible on the current theme."""
+    name = spec.get("colourscale") or "Viridis"
+    dark = spec.get("theme") == "dark"
+
+    if name == "Grayscale":
+        base = [[0.0, "#000000"], [1.0, "#ffffff"]]
+    else:
+        base = get_colorscale(name.lower())
+
+    return [[position, _readable(_to_rgb(colour), dark)] for position, colour in base]
 
 def _figure(chart, data, colour_values, colour_title, scale, zname, show_points, options, spec, warnings):
     fig = go.Figure()
@@ -506,14 +553,44 @@ def _figure(chart, data, colour_values, colour_title, scale, zname, show_points,
         low, high = float(data["z"].min()), float(data["z"].max())
         interval = contour_interval(spec, low, high)
         levels = contour_levels(low, high, interval)
+        filled = bool(spec.get("contour_fill"))
+        every = int(spec.get("major_every") or 0)
+        colorbar = dict(title=dict(text=zname, side="right"), x=1.02, xanchor="left", thickness=16, len=0.8)
 
         fig.add_contour(
             x=xs, y=ys, z=surface,
-            colorscale=scale,
-            colorbar=dict(title=dict(text=zname, side="right"), x=1.02, xanchor="left", thickness=16, len=0.8),
-            line=dict(width=1),
-            contours=dict(coloring="heatmap", showlabels=True, labelfont=dict(size=10), **levels),
+            colorscale=contour_colours(spec),
+            colorbar=colorbar,
+            line=dict(width=0.8),
+            contours=dict(
+                coloring="heatmap" if filled else "lines",
+                showlabels=True,
+                labelfont=dict(size=9),
+                **levels,
+            ),
+            name="Contours",
+            showlegend=False,
         )
+
+        if every > 0:
+            step = interval * every
+            fig.add_contour(
+                x=xs, y=ys, z=surface,
+                            colorscale=contour_colours(spec),
+                showscale=False,
+                line=dict(width=2.2),
+                contours=dict(
+                    coloring="lines",
+                    showlabels=True,
+                    labelfont=dict(size=11),
+                    start=math.floor(low / step) * step,
+                    end=math.ceil(high / step) * step,
+                    size=step,
+                ),
+                name="Major contours",
+                showlegend=False,
+                hoverinfo="skip",
+            )
 
         checks = {**checks, "contour_interval": interval, "contour_levels": int(math.ceil((levels["end"] - levels["start"]) / interval))}
 
@@ -552,6 +629,9 @@ def build_three_d(frame: pd.DataFrame, spec: dict) -> dict:
     data, x, y, z = xyz_data(frame, spec)
 
     scale = colour_scale_name(spec)
+
+    if scale == "Grayscale":
+        scale = grayscale_scale(spec.get("theme") == "dark")
     show_points = spec.get("show_points", True) is not False
     options = gridding_options(spec)
     warnings: list[str] = []

@@ -6,6 +6,13 @@ import { listFiles, type StoredFile } from "../../lib/db";
 import { isTableFile } from "../../lib/dataExplorer";
 import { setActiveDataset, useActiveDataset } from "../../lib/datasetStore";
 import { tidyLayout } from "../../lib/chartLayout";
+import { figureExtent, payloadFromFigure, type LoadedLayer } from "../../lib/chartStore";
+import { useLayerTraces } from "../../lib/useLayerTraces";
+import { SavedLayers } from "./SavedLayers";
+import { OpenedChartModal } from "./OpenedChartModal";
+import { SavedModelModal } from "./SavedModelModal";
+import { ExportChartBar } from "./ExportChartBar";
+import { Cesium3DModal, type SurfaceGrid } from "./Cesium3DModal";
 import {
   buildChart,
   fetchSchema,
@@ -40,9 +47,34 @@ const Plot = dynamic(
 const ALL_2D: ChartType[] = ["histogram", "box", "scatter", "line", "bar", "heatmap", "contour"];
 const ALL_3D: ChartType[] = ["scatter3d", "surface", "mesh"];
 const ALL_4D: ChartType[] = ["animated_scatter", "animated_3d", "animated_surface"];
-const NUMERIC_X: ChartType[] = ["histogram", "scatter", "scatter3d", "surface", "mesh", "contour", "animated_scatter", "animated_3d", "animated_surface"];
+const NUMERIC_X: ChartType[] = [
+  "histogram",
+  "scatter",
+  "scatter3d",
+  "surface",
+  "mesh",
+  "contour",
+  "animated_scatter",
+  "animated_3d",
+  "animated_surface",
+];
 
-const COLOUR_SCALES = ["Viridis", "Plasma", "Cividis", "Inferno", "Magma", "Turbo", "RdBu", "Earth", "Blues", "Greens", "Jet", "Hot"];
+const COLOUR_SCALES = [
+  "Viridis",
+  "Plasma",
+  "Cividis",
+  "Inferno",
+  "Magma",
+  "Turbo",
+  "RdBu",
+  "Earth",
+  "Blues",
+  "Greens",
+  "Jet",
+  "Hot",
+  "Grayscale",
+];
+
 const CAMERAS: { value: Camera; label: string }[] = [
   { value: "isometric", label: "Isometric" },
   { value: "top", label: "Top" },
@@ -114,7 +146,14 @@ const CHART_INFO: Record<ChartType, { label: string; help: string; needs: Needs 
   scatter3d: {
     label: "3D scatter",
     help: "Points in three dimensions. Drag to rotate and scroll to zoom.",
-    needs: { x: "X axis · number", y: "Y axis · number", z: "Z axis · number", colour: "Colour · number", colourscale: true, camera: true },
+    needs: {
+      x: "X axis · number",
+      y: "Y axis · number",
+      z: "Z axis · number",
+      colour: "Colour · number",
+      colourscale: true,
+      camera: true,
+    },
   },
   surface: {
     label: "3D surface",
@@ -129,7 +168,13 @@ const CHART_INFO: Record<ChartType, { label: string; help: string; needs: Needs 
   animated_scatter: {
     label: "Animated scatter",
     help: "Points that move over time. Press Play, or drag the timeline slider.",
-    needs: { x: "X axis · number", y: "Y axis · number", colour: "Colour · number", time: "Time · date or number", frames: true },
+    needs: {
+      x: "X axis · number",
+      y: "Y axis · number",
+      colour: "Colour · number",
+      time: "Time · date or number",
+      frames: true,
+    },
   },
   animated_3d: {
     label: "Animated 3D",
@@ -148,14 +193,31 @@ const CHART_INFO: Record<ChartType, { label: string; help: string; needs: Needs 
   animated_surface: {
     label: "Animated surface",
     help: "A 3D surface that reshapes over time, interpolated at each time step.",
-    needs: { x: "X axis · number", y: "Y axis · number", z: "Z axis · number", time: "Time · date or number", colourscale: true, camera: true, frames: true },
+    needs: {
+      x: "X axis · number",
+      y: "Y axis · number",
+      z: "Z axis · number",
+      time: "Time · date or number",
+      colourscale: true,
+      camera: true,
+      frames: true,
+    },
   },
 };
 
 /** Charts that plot individual points, so their points can be named (for example by borehole ID). */
-const POINT_CHARTS = new Set<ChartType>(["scatter", "scatter3d", "contour", "surface", "animated_scatter", "animated_3d", "animated_surface"]);
+const POINT_CHARTS = new Set<ChartType>([
+  "scatter",
+  "scatter3d",
+  "contour",
+  "surface",
+  "animated_scatter",
+  "animated_3d",
+  "animated_surface",
+]);
 
 const AGGREGATES: Aggregate[] = ["mean", "median", "sum", "count", "min", "max"];
+
 const FILTER_OPERATORS = [
   { value: "=", label: "equals" },
   { value: "!=", label: "does not equal" },
@@ -166,7 +228,25 @@ const FILTER_OPERATORS = [
   { value: "contains", label: "contains" },
 ];
 
-const sectionLabel = { fontSize: 11, color: "var(--muted)", letterSpacing: "0.06em", textTransform: "uppercase" as const };
+const sectionLabel = {
+  fontSize: 11,
+  color: "var(--muted)",
+  letterSpacing: "0.06em",
+  textTransform: "uppercase" as const,
+};
+
+/** Point markers: the samples, and any points from a layer. The eye button shows or hides these. */
+function isSampleTrace(trace: unknown): boolean {
+  const item = trace as { type?: string; mode?: string; name?: string };
+
+  return (
+    item.type === "scatter" &&
+    typeof item.mode === "string" &&
+    item.mode.includes("markers") &&
+    !item.mode.includes("lines") &&
+    !(item.name ?? "").toLowerCase().includes("major")
+  );
+}
 
 function Step({ number, title, children }: { number: number; title: string; children: ReactNode }) {
   return (
@@ -212,7 +292,12 @@ function FieldSelect({
   return (
     <label style={{ display: "grid", gap: 6, minWidth: 0 }}>
       <span style={sectionLabel}>{label}</span>
-      <select value={value} disabled={!onChange} onChange={(event) => onChange?.(event.target.value)} style={inputStyle}>
+      <select
+        value={value}
+        disabled={!onChange}
+        onChange={(event) => onChange?.(event.target.value)}
+        style={inputStyle}
+      >
         <option value="">{disabledNote ?? "Choose a column…"}</option>
         {options.map((field) => (
           <option key={field.name} value={field.name}>
@@ -239,7 +324,7 @@ export function ChartStudio({
   loadChatFiles: () => Promise<string[]>;
   onAttachToChat: (file: StoredFile) => void;
   onMaximize: (fileId: string) => void;
-    onSendToChat: () => void;
+  onSendToChat: () => void;
 }) {
   const stored = useLoad(listFiles, true, 0);
   const datasets = (stored.data ?? []).filter((item) => isTableFile(item.name));
@@ -269,15 +354,25 @@ export function ChartStudio({
   const [legend, setLegend] = useState(true);
   const [colourscale, setColourscale] = useState("Viridis");
   const [contourInterval, setContourInterval] = useState("");
-  const [showSamples, setShowSamples] = useState(true);
   const [contourMin, setContourMin] = useState("");
   const [contourMax, setContourMax] = useState("");
   const [majorEvery, setMajorEvery] = useState("5");
-  const [contourFill, setContourFill] = useState(true);
+  const [contourFill, setContourFill] = useState(false);
   const [contourLabels, setContourLabels] = useState(true);
   const [camera, setCamera] = useState<Camera>("isometric");
   const [pointLabel, setPointLabel] = useState("");
+  const [showSamples, setShowSamples] = useState(true);
   const [dark, setDark] = useState(false);
+
+  // Saved charts: the chart opened in the modal, the layers added to it, a counter that tells the
+  // saved list to reload after a save, the saved chart opened as a 3D model, and the 3D viewer.
+  const [openedChart, setOpenedChart] = useState<LoadedLayer | null>(null);
+  const [modelLayer, setModelLayer] = useState<LoadedLayer | null>(null);
+  const [activeLayerIds, setActiveLayerIds] = useState<string[]>([]);
+  const [savedVersion, setSavedVersion] = useState(0);
+  const [threeD, setThreeD] = useState(false);
+  const layers = useLayerTraces(activeLayerIds, dark);
+  const layerTraces = layers.traces;
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -343,6 +438,17 @@ export function ChartStudio({
     clearTimer();
     pinnedRef.current = false;
     setDrawerOpen(false);
+  }
+
+  /**
+   * Opens a saved chart. Its own layers are already stored in the file, so any layers that were
+   * added in the studio are cleared first. Otherwise they would be drawn a second time on top.
+   */
+  function openSavedChart(layer: LoadedLayer) {
+    if (layer.kind !== "figure") return;
+
+    setActiveLayerIds([]);
+    setOpenedChart(layer);
   }
 
   useEffect(() => () => clearTimer(), []);
@@ -473,6 +579,16 @@ export function ChartStudio({
     if (!next.charts.includes(chart)) setChart(next.charts[0]);
   }
 
+  function addLayer(id: string) {
+    setActiveLayerIds((previous) => (previous.includes(id) ? previous : [...previous, id]));
+  }
+
+  function toggleLayer(id: string) {
+    setActiveLayerIds((previous) =>
+      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
+    );
+  }
+
   /** The columns offered for each role, by what the chart needs. */
   function optionsFor(role: "x" | "y" | "z" | "colour" | "size" | "time"): SchemaField[] {
     if (role === "time") return fields.filter((field) => field.kind === "datetime" || field.kind === "numeric");
@@ -488,7 +604,9 @@ export function ChartStudio({
   }
 
   function updateFilter(index: number, next: Partial<FilterSpec>) {
-    setFilters((previous) => previous.map((item, position) => (position === index ? { ...item, ...next } : item)));
+    setFilters((previous) =>
+      previous.map((item, position) => (position === index ? { ...item, ...next } : item)),
+    );
   }
 
   /** The settings the user chose, in the form the backend reads. */
@@ -529,6 +647,7 @@ export function ChartStudio({
   }
 
   async function build() {
+    setOpenedChart(null);
     if (!datasetId) return;
 
     setBusy(true);
@@ -557,6 +676,17 @@ export function ChartStudio({
       setRenderError(messageOf(failure, "The scientific render failed."));
     } finally {
       setRendering(false);
+    }
+  }
+
+  // The contour grid for the 3D view (contour charts only).
+  let surfaceGrid: SurfaceGrid | null = null;
+
+  if (result && chart === "contour") {
+    try {
+      surfaceGrid = payloadFromFigure(result.figure.data, result.figure.layout, "surface", "grd").grid ?? null;
+    } catch {
+      surfaceGrid = null;
     }
   }
 
@@ -640,7 +770,13 @@ export function ChartStudio({
       </div>
 
       {datasetId && fields.length > 0 && (
-        <VizAssistant datasetId={datasetId} sheet={sheet} result={result} currentSpec={currentSpec} onApply={applySuggestion} />
+        <VizAssistant
+          datasetId={datasetId}
+          sheet={sheet}
+          result={result}
+          currentSpec={currentSpec}
+          onApply={applySuggestion}
+        />
       )}
 
       {fields.length > 0 && (
@@ -650,7 +786,12 @@ export function ChartStudio({
           <Step number={1} title="Select visualization">
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
               {CATEGORIES.map((item) => (
-                <button key={item.id} type="button" onClick={() => chooseCategory(item)} style={tileStyle(item.id === categoryId)}>
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => chooseCategory(item)}
+                  style={tileStyle(item.id === categoryId)}
+                >
                   <span style={{ fontSize: 18 }}>{item.icon}</span>
                   {item.label}
                 </button>
@@ -682,13 +823,28 @@ export function ChartStudio({
           <Step number={2} title="Assign dataset variables">
             <div style={{ display: "grid", gap: 14, gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))" }}>
               {needs.x && (
-                <FieldSelect label={needs.x} value={assign.x} onChange={(value) => setAssign({ ...assign, x: value })} options={optionsFor("x")} />
+                <FieldSelect
+                  label={needs.x}
+                  value={assign.x}
+                  onChange={(value) => setAssign({ ...assign, x: value })}
+                  options={optionsFor("x")}
+                />
               )}
               {needs.y && (
-                <FieldSelect label={needs.y} value={assign.y} onChange={(value) => setAssign({ ...assign, y: value })} options={optionsFor("y")} />
+                <FieldSelect
+                  label={needs.y}
+                  value={assign.y}
+                  onChange={(value) => setAssign({ ...assign, y: value })}
+                  options={optionsFor("y")}
+                />
               )}
               {needs.z && (
-                <FieldSelect label={needs.z} value={assign.z} onChange={(value) => setAssign({ ...assign, z: value })} options={optionsFor("z")} />
+                <FieldSelect
+                  label={needs.z}
+                  value={assign.z}
+                  onChange={(value) => setAssign({ ...assign, z: value })}
+                  options={optionsFor("z")}
+                />
               )}
               {needs.time && (
                 <FieldSelect
@@ -722,9 +878,15 @@ export function ChartStudio({
           {/* 3. CHOOSE DATA */}
 
           <Step number={3} title="Choose data">
-            <ColumnChecklist columns={fields.map((field) => field.name)} selected={columns} onChange={setColumns} />
+            <ColumnChecklist
+              columns={fields.map((field) => field.name)}
+              selected={columns}
+              onChange={setColumns}
+            />
             <small style={muted}>
-              {columns.length ? `Using ${columns.length} column(s).` : "No columns ticked: every column is available to the chart."}
+              {columns.length
+                ? `Using ${columns.length} column(s).`
+                : "No columns ticked: every column is available to the chart."}
             </small>
 
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "end" }}>
@@ -760,7 +922,11 @@ export function ChartStudio({
 
               {filters.map((item, index) => (
                 <div key={index} style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                  <select value={item.column} onChange={(event) => updateFilter(index, { column: event.target.value })} style={{ ...inputStyle, minWidth: 180 }}>
+                  <select
+                    value={item.column}
+                    onChange={(event) => updateFilter(index, { column: event.target.value })}
+                    style={{ ...inputStyle, minWidth: 180 }}
+                  >
                     {fields.map((field) => (
                       <option key={field.name} value={field.name}>
                         {field.name}
@@ -768,7 +934,11 @@ export function ChartStudio({
                     ))}
                   </select>
 
-                  <select value={item.op} onChange={(event) => updateFilter(index, { op: event.target.value })} style={inputStyle}>
+                  <select
+                    value={item.op}
+                    onChange={(event) => updateFilter(index, { op: event.target.value })}
+                    style={inputStyle}
+                  >
                     {FILTER_OPERATORS.map((operator) => (
                       <option key={operator.value} value={operator.value}>
                         {operator.label}
@@ -795,7 +965,12 @@ export function ChartStudio({
               ))}
 
               <div>
-                <button type="button" className="secondary-button" onClick={addFilter} style={{ padding: "5px 12px", fontSize: 12 }}>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={addFilter}
+                  style={{ padding: "5px 12px", fontSize: 12 }}
+                >
                   + Add filter
                 </button>
               </div>
@@ -813,7 +988,11 @@ export function ChartStudio({
 
               {needs.trendline && (
                 <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
-                  <input type="checkbox" checked={trendline} onChange={(event) => setTrendline(event.target.checked)} />
+                  <input
+                    type="checkbox"
+                    checked={trendline}
+                    onChange={(event) => setTrendline(event.target.checked)}
+                  />
                   Show trendline
                 </label>
               )}
@@ -835,7 +1014,11 @@ export function ChartStudio({
               {needs.colourscale && (
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={sectionLabel}>Colour scale</span>
-                  <select value={colourscale} onChange={(event) => setColourscale(event.target.value)} style={inputStyle}>
+                  <select
+                    value={colourscale}
+                    onChange={(event) => setColourscale(event.target.value)}
+                    style={inputStyle}
+                  >
                     {COLOUR_SCALES.map((scale) => (
                       <option key={scale} value={scale}>
                         {scale}
@@ -849,52 +1032,77 @@ export function ChartStudio({
                 <>
                   <label style={{ display: "grid", gap: 6 }}>
                     <span style={sectionLabel}>Interval between lines</span>
-                    <input type="number" min={0} step="any" value={contourInterval} placeholder="Auto"
-                      onChange={(event) => setContourInterval(event.target.value)} style={{ ...inputStyle, width: 120 }} />
+                    <input
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={contourInterval}
+                      placeholder="Auto"
+                      onChange={(event) => setContourInterval(event.target.value)}
+                      style={{ ...inputStyle, width: 120 }}
+                    />
                   </label>
                   <label style={{ display: "grid", gap: 6 }}>
                     <span style={sectionLabel}>Minimum</span>
-                    <input type="number" step="any" value={contourMin} placeholder="Data minimum"
-                      onChange={(event) => setContourMin(event.target.value)} style={{ ...inputStyle, width: 130 }} />
+                    <input
+                      type="number"
+                      step="any"
+                      value={contourMin}
+                      placeholder="Data minimum"
+                      onChange={(event) => setContourMin(event.target.value)}
+                      style={{ ...inputStyle, width: 130 }}
+                    />
                   </label>
                   <label style={{ display: "grid", gap: 6 }}>
                     <span style={sectionLabel}>Maximum</span>
-                    <input type="number" step="any" value={contourMax} placeholder="Data maximum"
-                      onChange={(event) => setContourMax(event.target.value)} style={{ ...inputStyle, width: 130 }} />
+                    <input
+                      type="number"
+                      step="any"
+                      value={contourMax}
+                      placeholder="Data maximum"
+                      onChange={(event) => setContourMax(event.target.value)}
+                      style={{ ...inputStyle, width: 130 }}
+                    />
                   </label>
                   <label style={{ display: "grid", gap: 6 }}>
                     <span style={sectionLabel}>Major line every</span>
-                    <input type="number" min={0} max={50} value={majorEvery} placeholder="0 = off"
-                      onChange={(event) => setMajorEvery(event.target.value)} style={{ ...inputStyle, width: 110 }} />
+                    <input
+                      type="number"
+                      min={0}
+                      max={50}
+                      value={majorEvery}
+                      placeholder="0 = off"
+                      onChange={(event) => setMajorEvery(event.target.value)}
+                      style={{ ...inputStyle, width: 110 }}
+                    />
                   </label>
                   <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
-                    <input type="checkbox" checked={contourFill} onChange={(event) => setContourFill(event.target.checked)} />
+                    <input
+                      type="checkbox"
+                      checked={contourFill}
+                      onChange={(event) => setContourFill(event.target.checked)}
+                    />
                     Fill between contours
                   </label>
                   <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
-                    <input type="checkbox" checked={contourLabels} onChange={(event) => setContourLabels(event.target.checked)} />
+                    <input
+                      type="checkbox"
+                      checked={contourLabels}
+                      onChange={(event) => setContourLabels(event.target.checked)}
+                    />
                     Label contours
                   </label>
                 </>
-)}
-                            {chart === "contour" && (
-                <label style={{ display: "grid", gap: 6 }}>
-                  <span style={sectionLabel}>Contour interval (min 0.5, Z units)</span>
-                  <input
-                    type="number"
-                    min={0.5}
-                    step={0.5}
-                    value={contourInterval}
-                    placeholder="Automatic"
-                    onChange={(event) => setContourInterval(event.target.value)}
-                    style={{ ...inputStyle, width: 200 }}
-                  />
-                </label>
               )}
+
               {needs.camera && (
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={sectionLabel}>Camera view</span>
-                  <select value={camera} onChange={(event) => setCamera(event.target.value as Camera)} style={inputStyle}>
+                  <select
+                    value={camera}
+                    onChange={(event) => setCamera(event.target.value as Camera)}
+                    style={inputStyle}
+                  >
                     {CAMERAS.map((item) => (
                       <option key={item.value} value={item.value}>
                         {item.label}
@@ -907,7 +1115,11 @@ export function ChartStudio({
               {needs.aggregate && (
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={sectionLabel}>Summarise with</span>
-                  <select value={aggregate} onChange={(event) => setAggregate(event.target.value as Aggregate)} style={inputStyle}>
+                  <select
+                    value={aggregate}
+                    onChange={(event) => setAggregate(event.target.value as Aggregate)}
+                    style={inputStyle}
+                  >
                     {AGGREGATES.map((item) => (
                       <option key={item} value={item}>
                         {item}
@@ -920,7 +1132,11 @@ export function ChartStudio({
               {POINT_CHARTS.has(chart) && (
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={sectionLabel}>Label points with</span>
-                  <select value={pointLabel} onChange={(event) => setPointLabel(event.target.value)} style={inputStyle}>
+                  <select
+                    value={pointLabel}
+                    onChange={(event) => setPointLabel(event.target.value)}
+                    style={inputStyle}
+                  >
                     <option value="">No labels</option>
                     {fields.map((field) => (
                       <option key={field.name} value={field.name}>
@@ -930,6 +1146,7 @@ export function ChartStudio({
                   </select>
                 </label>
               )}
+
               {needs.bins && (
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={sectionLabel}>Number of bins</span>
@@ -953,104 +1170,167 @@ export function ChartStudio({
             <button className="primary-button" type="button" onClick={build} disabled={busy || !datasetId}>
               {busy ? "Building…" : "Build chart"}
             </button>
-            {result && (
-              <small style={muted}>
-                Used {(result.rows_used ?? 0).toLocaleString()} of {(result.rows_total ?? 0).toLocaleString()} rows
-                {result.frames ? ` · ${result.frames} time steps` : ""}
-              </small>
-            )}
           </div>
+
+          {/* BUILT CHART */}
+
+          {result && (() => {
+            const shownFigure = result.figure;
+            const allTraces = [...shownFigure.data, ...layerTraces];
+            const baseLayout = tidyLayout(shownFigure.layout, legend, dark);
+
+            // With layers on the chart, both axes stay at the base chart's range, so nothing shrinks.
+            const extent =
+              layerTraces.length > 0 && !("scene" in shownFigure.layout)
+                ? figureExtent(shownFigure.data)
+                : null;
+
+            const layout = extent
+              ? {
+                  ...baseLayout,
+                  xaxis: { ...(baseLayout.xaxis as object), range: extent.x, autorange: false },
+                  yaxis: { ...(baseLayout.yaxis as object), range: extent.y, autorange: false },
+                }
+              : baseLayout;
+
+            // The points that are drawn: the samples follow the eye button, and layers follow it too.
+            const drawn = allTraces.map((trace) =>
+              isSampleTrace(trace) ? { ...(trace as object), visible: showSamples } : trace,
+            );
+
+            return (
+              <div style={{ display: "grid", gap: 12, minWidth: 0, width: "100%" }}>
+                <ChartActions
+                  result={result}
+                  label={CHART_INFO[chart].label}
+                  fileName={selectedFile?.name ?? ""}
+                  sheet={sheet}
+                  spec={currentSpec()}
+                  onSendToChat={onSendToChat}
+                />
+
+                {result.warnings.map((note, index) => (
+                  <small key={index} style={{ color: "#d6a536" }}>
+                    {note}
+                  </small>
+                ))}
+
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "flex-end",
+                    alignItems: "center",
+                    gap: 8,
+                    marginBottom: 4,
+                  }}
+                >
+                  <small style={muted}>{showSamples ? "Samples shown" : "Samples hidden"}</small>
+                  <button
+                    type="button"
+                    onClick={() => setShowSamples((previous) => !previous)}
+                    aria-pressed={showSamples}
+                    title={showSamples ? "Hide sample points" : "Show sample points"}
+                    aria-label={showSamples ? "Hide sample points" : "Show sample points"}
+                    className="secondary-button"
+                    style={{ width: 34, height: 30, display: "grid", placeItems: "center", padding: 0, fontSize: 16 }}
+                  >
+                    {showSamples ? "👁" : "🚫"}
+                  </button>
+                </div>
+
+                <div style={{ width: "100%", minWidth: 0 }}>
+                  <Plot
+                    key="built"
+                    data={drawn}
+                    frames={shownFigure.frames ?? []}
+                    layout={layout}
+                    config={{
+                      responsive: true,
+                      displaylogo: false,
+                      displayModeBar: true,
+                      modeBarButtonsToRemove: ["lasso2d", "select2d"],
+                    }}
+                    useResizeHandler
+                    style={{ width: "100%" }}
+                  />
+                </div>
+
+                <ExportChartBar
+                  data={drawn}
+                  layout={layout}
+                  frames={shownFigure.frames ?? []}
+                  defaultName={`${CHART_INFO[chart].label} chart`}
+                  layerTitles={layers.loaded.map((item) => item.title)}
+                  onSaved={() => setSavedVersion((value) => value + 1)}
+                  onSendToChat={onSendToChat}
+                />
+
+                {surfaceGrid && (
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => setThreeD(true)}
+                    style={{ padding: "6px 10px", fontSize: 12, justifySelf: "start" }}
+                  >
+                    3D view (Cesium)
+                  </button>
+                )}
+
+                {result.stats.length > 0 && (
+                  <div
+                    style={{
+                      overflow: "auto",
+                      maxHeight: 320,
+                      border: "1px solid var(--border)",
+                      borderRadius: 10,
+                    }}
+                  >
+                    <table style={{ borderCollapse: "collapse", fontSize: 12, minWidth: "100%" }}>
+                      <thead>
+                        <tr>
+                          {statColumns.map((column) => (
+                            <th
+                              key={column}
+                              style={{
+                                padding: "6px 10px",
+                                textAlign: "left",
+                                borderBottom: "1px solid var(--border)",
+                                whiteSpace: "nowrap",
+                                position: "sticky",
+                                top: 0,
+                                background: "var(--surface)",
+                              }}
+                            >
+                              {column}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {result.stats.map((row, index) => (
+                          <tr key={index}>
+                            {statColumns.map((column) => (
+                              <td
+                                key={column}
+                                style={{
+                                  padding: "6px 10px",
+                                  borderBottom: "1px solid var(--border)",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {row[column] ?? ""}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </>
-      )}
-
-      {error && (
-        <div className="inline-error" role="alert">
-          {error}
-        </div>
-      )}
-
-      {result && (
-        <div style={{ display: "grid", gap: 12, minWidth: 0 }}>
-          <ChartActions
-            result={result}
-            label={CHART_INFO[chart].label}
-            fileName={selectedFile?.name ?? ""}
-            sheet={sheet}
-            spec={currentSpec()}
-            onSendToChat={onSendToChat}
-          />
-
-                    <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8 }}>
-            <small style={muted}>{showSamples ? "Samples shown" : "Samples hidden"}</small>
-            <button
-              type="button"
-              onClick={() => setShowSamples((previous) => !previous)}
-              aria-pressed={showSamples}
-              title={showSamples ? "Hide sample points" : "Show sample points"}
-              aria-label={showSamples ? "Hide sample points" : "Show sample points"}
-              className="secondary-button"
-              style={{ width: 34, height: 30, display: "grid", placeItems: "center", padding: 0, fontSize: 16 }}
-            >
-              {showSamples ? "👁" : "🚫"}
-            </button>
-          </div>
-
-          <div style={{ width: "100%", minWidth: 0 }}>
-            <Plot
-              data={result.figure.data.map((trace) => {
-                const item = trace as { name?: string };
-                return item.name === "Samples" ? { ...item, visible: showSamples } : trace;
-              })}
-              frames={result.figure.frames ?? []}
-              layout={tidyLayout(result.figure.layout, legend)}
-              config={{ responsive: true, displaylogo: false }}
-              useResizeHandler
-              style={{ width: "100%" }}
-            />
-          </div>
-
-          {result.stats.length > 0 && (
-                      <div style={{ width: "100%", minWidth: 0, position: "relative" }}>
-            <button
-              type="button"
-              onClick={() => setShowSamples((previous) => !previous)}
-              aria-pressed={showSamples}
-              title={showSamples ? "Hide sample points" : "Show sample points"}
-              aria-label={showSamples ? "Hide sample points" : "Show sample points"}
-              style={{
-                position: "absolute",
-                top: 8,
-                right: 8,
-                zIndex: 2,
-                width: 30,
-                height: 30,
-                display: "grid",
-                placeItems: "center",
-                borderRadius: 8,
-                border: "1px solid var(--border)",
-                background: "var(--surface)",
-                color: "inherit",
-                cursor: "pointer",
-                fontSize: 16,
-              }}
-            >
-              {showSamples ? "👁" : "🚫"}
-            </button>
-
-            <Plot
-              data={result.figure.data.map((trace) => {
-                const item = trace as { name?: string };
-                return item.name === "Samples" ? { ...item, visible: showSamples } : trace;
-              })}
-              frames={result.figure.frames ?? []}
-              layout={{ ...result.figure.layout, autosize: true, showlegend: legend }}
-              config={{ responsive: true, displaylogo: false }}
-              useResizeHandler
-              style={{ width: "100%" }}
-            />
-          </div>
-          )}
-        </div>
       )}
 
       {/* SCIENTIFIC RENDER (3D) */}
@@ -1059,16 +1339,26 @@ export function ChartStudio({
         <div style={{ display: "grid", gap: 10, padding: 14, borderRadius: 10, border: "1px solid var(--border)" }}>
           <strong style={{ fontSize: 13 }}>Scientific render (PyVista)</strong>
           <small style={muted}>
-            A high-quality off-screen render of the same X, Y and Z choices, colour scale and camera. Needs PyVista on the backend.
+            A high-quality off-screen render of the same X, Y and Z choices, colour scale and camera. Needs PyVista on
+            the backend.
           </small>
 
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-            <select value={renderMode} onChange={(event) => setRenderMode(event.target.value as "points" | "surface")} style={inputStyle}>
+            <select
+              value={renderMode}
+              onChange={(event) => setRenderMode(event.target.value as "points" | "surface")}
+              style={inputStyle}
+            >
               <option value="points">Points</option>
               <option value="surface">Surface</option>
             </select>
 
-            <button type="button" className="secondary-button" onClick={renderNow} disabled={rendering || !assign.x || !assign.y || !assign.z}>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={renderNow}
+              disabled={rendering || !assign.x || !assign.y || !assign.z}
+            >
               {rendering ? "Rendering…" : "Render scientific view"}
             </button>
           </div>
@@ -1088,12 +1378,58 @@ export function ChartStudio({
                 style={{ maxWidth: "100%", borderRadius: 10, border: "1px solid var(--border)" }}
               />
               <small style={muted}>
-                {rendered.points.toLocaleString()} points · {rendered.mode} · drawn with {rendered.renderer ?? "pyvista"}
+                {rendered.points.toLocaleString()} points · {rendered.mode} · drawn with{" "}
+                {rendered.renderer ?? "pyvista"}
               </small>
               {rendered.note && <small style={{ color: "#d6a536" }}>{rendered.note}</small>}
             </>
           )}
         </div>
+      )}
+
+      {/* SAVED CHARTS (always visible, whatever chart is on screen) */}
+
+      <SavedLayers
+        figureData={result?.figure.data ?? []}
+        figureLayout={result?.figure.layout ?? {}}
+        figureFrames={result?.figure.frames}
+        chartType={chart}
+        savedVersion={savedVersion}
+        onOpen={openSavedChart}
+        onModel={(layer) => setModelLayer(layer)}
+        onDeleted={(id) => setActiveLayerIds((previous) => previous.filter((item) => item !== id))}
+      />
+
+      {/* OPENED SAVED CHART: one modal only */}
+
+      {openedChart?.kind === "figure" && (
+        <OpenedChartModal
+          layer={openedChart}
+          loadedLayers={layers.loaded}
+          activeIds={activeLayerIds}
+          legend={legend}
+          dark={dark}
+          onClose={() => setOpenedChart(null)}
+          onAddLayer={addLayer}
+          onRemoveLayer={toggleLayer}
+          onSaved={() => setSavedVersion((value) => value + 1)}
+          onSendToChat={onSendToChat}
+        />
+      )}
+
+      {/* 3D MODEL FROM A SAVED CHART */}
+
+      {modelLayer && <SavedModelModal layer={modelLayer} onClose={() => setModelLayer(null)} />}
+
+      {/* 3D VIEWER FOR THE BUILT CONTOUR */}
+
+      {threeD && surfaceGrid && (
+        <Cesium3DModal
+          grid={surfaceGrid}
+          epsg={32735}
+          interval={contourInterval ? Number(contourInterval) : undefined}
+          onClose={() => setThreeD(false)}
+        />
       )}
 
       {/* DATA EXPLORER SIDE PANEL (hover over Load chat files, or click to pin) */}

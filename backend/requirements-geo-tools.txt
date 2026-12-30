@@ -1,3 +1,6 @@
 simpleeval>=1.0,<2.0
 pyproj>=3.6,<4.0
 defusedxml>=0.7,<1.0
+whitebox>=2.3
+scikit-image>=0.22
+rasterio>=1.4

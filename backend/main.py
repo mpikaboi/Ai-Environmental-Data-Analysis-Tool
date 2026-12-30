@@ -9,6 +9,14 @@ from typing import Annotated, Literal, Optional
 from xml.etree import ElementTree as StdElementTree
 
 import httpx
+from geo3d_routes import router as geo3d_router
+from geo3d_model_routes import router as geo3d_model_router
+from geo3d_render_routes import router as geo3d_render_router
+from hydrology_routes import router as hydrology_router
+from terrain_routes import router as terrain_router
+from dem_routes import router as dem_router
+from grid_export_routes import router as grid_export_router
+from geo3d_section_routes import router as geo3d_section_router
 import pandas as pd
 from defusedxml import ElementTree as SafeElementTree
 from docx import Document
@@ -27,6 +35,7 @@ from report_export import EXPORTERS, safe_filename
 from section_routes import load_sections_for_ai, router as section_router, _owned_file as _owned_file_row, BUCKET as STORAGE_BUCKET
 from supabase_client import get_supabase_admin
 from data_routes import router as data_router
+from chart_routes import router as chart_router
 import data_engine
 import query_planner
 from visualization_routes import router as visualization_router
@@ -50,7 +59,16 @@ app = FastAPI(
 app.include_router(visualization_router)
 app.include_router(section_router)
 app.include_router(data_router)
+app.include_router(chart_router)
 app.include_router(geo_tools_router)
+app.include_router(geo3d_router)
+app.include_router(geo3d_render_router)
+app.include_router(geo3d_model_router)
+app.include_router(hydrology_router)
+app.include_router(terrain_router)
+app.include_router(dem_router)
+app.include_router(dem_router)
+app.include_router(geo3d_section_router)
 
 @app.middleware("http")
 async def report_unexpected_errors(request, call_next):
@@ -75,6 +93,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Terrain-Engine", "X-Terrain-Note", "Content-Disposition"],
 )
 
 

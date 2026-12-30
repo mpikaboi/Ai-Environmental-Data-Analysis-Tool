@@ -5,17 +5,23 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { dangerButton } from "./viewKit";
 import { LocationSearch, type PlaceResult } from "./LocationSearch";
+import { ION_TOKEN, loadCesium } from "../../lib/cesiumLoader";
+import { DemGridView, type SharedKmlLayer } from "./DemGridView";
+import { FilesSideModal } from "./FilesSideModal";
+import {
+  GLOBE_ACCEPT,
+  checkGlobeFile,
+  loadGlobeSource,
+  saveGlobeFileToLibrary,
+} from "../../lib/geoFiles";
 
-const CESIUM_VERSION = "1.124.0";
-const CESIUM_CDN = `https://cdn.jsdelivr.net/npm/cesium@${CESIUM_VERSION}/Build/Cesium/`;
-const ION_TOKEN = process.env.NEXT_PUBLIC_CESIUM_ION_TOKEN ?? "";
 const SECTION_SAMPLES = 120;
 const EARTH_RADIUS_M = 6371008.8;
 const ACCENT = "#00f0c0";
 
 type Tool = "none" | "coords" | "distance" | "area" | "section";
 type BaseKey = "satellite" | "streets";
-type DataLayer = { id: string; name: string; file: File; source: any; visible: boolean };
+type DataLayer = SharedKmlLayer;
 type Readout = { title: string; lines: string[] } | null;
 type Profile = { distances: number[]; heights: number[] } | null;
 
@@ -63,7 +69,7 @@ const sideMenu: CSSProperties = {
   top: "100%",
   left: 0,
   zIndex: 30,
-  minWidth: 220,
+  minWidth: 240,
   display: "grid",
   gap: 4,
   padding: 6,
@@ -182,35 +188,6 @@ async function buildProfile(Cesium: any, viewer: any, points: any[]) {
   return { distances, heights };
 }
 
-/** Loads Cesium from the CDN once, and reuses it on later visits. */
-function loadCesium(): Promise<any> {
-  const scope = window as any;
-
-  if (scope.Cesium) return Promise.resolve(scope.Cesium);
-
-  scope.CESIUM_BASE_URL = CESIUM_CDN;
-
-  if (!document.querySelector("link[data-cesium]")) {
-    const link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.href = `${CESIUM_CDN}Widgets/widgets.css`;
-    link.dataset.cesium = "true";
-    document.head.appendChild(link);
-  }
-
-  return new Promise((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = `${CESIUM_CDN}Cesium.js`;
-    script.async = true;
-    script.onload = () => {
-      if (ION_TOKEN) scope.Cesium.Ion.defaultAccessToken = ION_TOKEN;
-      resolve(scope.Cesium);
-    };
-    script.onerror = () => reject(new Error("Cesium could not be downloaded. Check your internet connection."));
-    document.head.appendChild(script);
-  });
-}
-
 /** The elevation profile drawn as a simple line chart. */
 function ProfileChart({ profile }: { profile: NonNullable<Profile> }) {
   const width = 640;
@@ -245,8 +222,16 @@ function ProfileChart({ profile }: { profile: NonNullable<Profile> }) {
   );
 }
 
-/** A small Attach button. Hovering it opens a menu with the upload option. */
-function AttachMenu({ disabled, onUpload }: { disabled: boolean; onUpload: () => void }) {
+/** Attach: hover to open the menu, with Upload from device and Load from files. */
+function AttachMenu({
+  disabled,
+  onDevice,
+  onFiles,
+}: {
+  disabled: boolean;
+  onDevice: () => void;
+  onFiles: () => void;
+}) {
   const [open, setOpen] = useState(false);
 
   return (
@@ -271,11 +256,24 @@ function AttachMenu({ disabled, onUpload }: { disabled: boolean; onUpload: () =>
             className="add-menu-item"
             onClick={() => {
               setOpen(false);
-              onUpload();
+              onDevice();
             }}
           >
-            <strong>Upload KML / KMZ</strong>
-            <small>Add a layer to the map</small>
+            <strong>Upload from device</strong>
+            <small>Save to your files and show on the globe</small>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="add-menu-item"
+            onClick={() => {
+              setOpen(false);
+              onFiles();
+            }}
+          >
+            <strong>Load from files</strong>
+            <small>Open your saved KML, KMZ, GeoJSON and CSV files</small>
           </button>
         </div>
       )}
@@ -298,6 +296,7 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
   const [tool, setTool] = useState<Tool>("none");
   const [layers, setLayers] = useState<DataLayer[]>([]);
   const [busy, setBusy] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<Readout>(null);
   const [profile, setProfile] = useState<Profile>(null);
@@ -321,8 +320,6 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
         infoBox: true,
         selectionIndicator: true,
       });
-
-      viewer.scene.globe.depthTestAgainstTerrain = true;
 
       if (ION_TOKEN) {
         try {
@@ -380,15 +377,18 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
 
   function pickPoint(position: any) {
     const viewer = viewerRef.current;
-    let picked: any;
+    const Cesium = cesiumRef.current;
+    const scene = viewer.scene;
 
-    try {
-      picked = viewer.scene.pickPosition(position);
-    } catch {
-      picked = undefined;
+    // With real terrain, intersect the click ray with the terrain surface.
+    if (!(scene.terrainProvider instanceof Cesium.EllipsoidTerrainProvider)) {
+      const ray = viewer.camera.getPickRay(position);
+      const hit = scene.globe.pick(ray, scene);
+      if (hit) return hit;
     }
 
-    return picked ?? viewer.camera.pickEllipsoid(position, viewer.scene.globe.ellipsoid);
+    // Flat globe: intersect the click ray with the ellipsoid. Exact at any zoom.
+    return viewer.camera.pickEllipsoid(position, scene.globe.ellipsoid);
   }
 
   function removeEntities(list: any[]) {
@@ -621,40 +621,63 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
     setTool(tool === next ? "none" : next);
   }
 
-  async function addKml(file: File) {
+  /**
+   * Adds a checked geo file to the top globe. Used by device uploads and by the Files panel.
+   * Throws a readable message if the file cannot be shown.
+   */
+  async function addLayer(file: File) {
     const viewer = viewerRef.current;
     const Cesium = cesiumRef.current;
-    if (!viewer || !Cesium) return;
+    if (!viewer || !Cesium) throw new Error("The globe is not ready yet.");
 
+    const problem = await checkGlobeFile(file);
+    if (problem) throw new Error(problem);
+
+    const source = await loadGlobeSource(Cesium, viewer, file);
+    await viewer.dataSources.add(source);
+
+    setLayers((previous) => [
+      ...previous,
+      {
+        id: `${Date.now()}-${Math.random()}`,
+        name: file.name,
+        file,
+        source,
+        visibleFirst: true,
+        visibleTerrain: true,
+      },
+    ]);
+
+    viewer.flyTo(source);
+  }
+
+  /** Upload from device: the file is checked, saved to your files, then shown on the globe. */
+  async function handleDeviceFile(file: File) {
     setBusy(true);
     setError("");
 
     try {
-      const source = await Cesium.KmlDataSource.load(file, {
-        camera: viewer.scene.camera,
-        canvas: viewer.scene.canvas,
-        clampToGround: true,
-      });
+      const problem = await checkGlobeFile(file);
+      if (problem) throw new Error(problem);
 
-      await viewer.dataSources.add(source);
-
-      setLayers((previous) => [
-        ...previous,
-        { id: `${Date.now()}-${Math.random()}`, name: file.name, file, source, visible: true },
-      ]);
-
-      viewer.flyTo(source);
+      await saveGlobeFileToLibrary(file);
+      await addLayer(file);
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "This KML or KMZ file could not be read.");
+      setError(failure instanceof Error ? failure.message : "This file could not be shown on the globe.");
     } finally {
       setBusy(false);
     }
   }
 
-  function toggleLayer(layer: DataLayer) {
-    layer.source.show = !layer.visible;
+  function toggleFirstGlobeLayer(layer: DataLayer) {
+    const visibleFirst = !layer.visibleFirst;
+    layer.source.show = visibleFirst;
+    setLayers((previous) => previous.map((item) => (item.id === layer.id ? { ...item, visibleFirst } : item)));
+  }
+
+  function toggleTerrainGlobeLayer(id: string) {
     setLayers((previous) =>
-      previous.map((item) => (item.id === layer.id ? { ...item, visible: !item.visible } : item)),
+      previous.map((item) => (item.id === id ? { ...item, visibleTerrain: !item.visibleTerrain } : item)),
     );
   }
 
@@ -666,7 +689,10 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
     viewerRef.current?.dataSources.remove(layer.source, true);
     setLayers((previous) => previous.filter((item) => item.id !== layer.id));
   }
-
+  /** Returns the top globe to its original whole-globe view. Measurements and layers are kept. */
+  function resetTopView() {
+    viewerRef.current?.camera.flyHome(1.5);
+  }
   /** Flies the globe to a searched place, and drops a pin on it. */
   function flyToPlace(place: PlaceResult) {
     const viewer = viewerRef.current;
@@ -709,12 +735,12 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
       <input
         ref={fileRef}
         type="file"
-        accept=".kml,.kmz"
+        accept={GLOBE_ACCEPT}
         hidden
         disabled={busy}
         onChange={(event) => {
           const file = event.target.files?.[0];
-          if (file) addKml(file);
+          if (file) void handleDeviceFile(file);
           event.target.value = "";
         }}
       />
@@ -722,7 +748,11 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
       <LocationSearch onSelect={flyToPlace} />
 
       <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-        <AttachMenu disabled={!ready || busy} onUpload={() => fileRef.current?.click()} />
+        <AttachMenu
+          disabled={!ready || busy}
+          onDevice={() => fileRef.current?.click()}
+          onFiles={() => setFilesOpen(true)}
+        />
 
         <span style={divider} />
 
@@ -773,7 +803,9 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
         <button type="button" className="secondary-button" style={smallButton} onClick={undoPoint} disabled={pointCount === 0}>
           Undo point
         </button>
-
+                <button type="button" className="secondary-button" style={smallButton} onClick={resetTopView} disabled={!ready}>
+          Reset view
+        </button>
         <button type="button" className="secondary-button" style={{ ...smallButton, ...dangerButton }} onClick={clearAll}>
           Clear
         </button>
@@ -828,12 +860,15 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
           <span style={smallLabel}>Layers</span>
 
           {layers.length === 0 ? (
-            <p style={{ ...hintText, margin: 0 }}>Attach a KML or KMZ file to add a layer to the map.</p>
+            <p style={{ ...hintText, margin: 0 }}>Attach a file to add a layer to the map.</p>
           ) : (
             layers.map((layer) => (
-              <div key={layer.id} style={{ display: "grid", gap: 8, padding: 8, border: "1px solid var(--border)", borderRadius: 8 }}>
+              <div
+                key={layer.id}
+                style={{ display: "grid", gap: 8, padding: 8, border: "1px solid var(--border)", borderRadius: 8 }}
+              >
                 <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, minWidth: 0 }}>
-                  <input type="checkbox" checked={layer.visible} onChange={() => toggleLayer(layer)} />
+                  <input type="checkbox" checked={layer.visibleFirst} onChange={() => toggleFirstGlobeLayer(layer)} />
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{layer.name}</span>
                 </label>
 
@@ -848,7 +883,11 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
                     </button>
                   )}
 
-                  <button className="secondary-button" style={{ ...smallButton, ...dangerButton }} onClick={() => removeLayer(layer)}>
+                  <button
+                    className="secondary-button"
+                    style={{ ...smallButton, ...dangerButton }}
+                    onClick={() => removeLayer(layer)}
+                  >
                     Remove
                   </button>
                 </div>
@@ -864,6 +903,15 @@ export function GeoMapView({ onSendToChat }: { onSendToChat?: (file: File) => vo
           <ProfileChart profile={profile} />
         </div>
       )}
+
+      <DemGridView
+        layers={layers}
+        onToggleTerrainLayer={toggleTerrainGlobeLayer}
+        onZoomLayer={zoomTo}
+        onRemoveLayer={removeLayer}
+      />
+
+      <FilesSideModal open={filesOpen} onClose={() => setFilesOpen(false)} onLoad={addLayer} />
     </div>
   );
 }
