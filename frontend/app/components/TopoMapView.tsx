@@ -5,6 +5,9 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import type { DemGrid } from "../../lib/demGrid";
 import { runTopographic, toMetres, type TopoResult } from "../../lib/topoMap";
+import { dangerButton } from "./viewKit";
+
+const PLOT_HEIGHT = 560;
 
 const smallLabel: CSSProperties = {
   color: "var(--muted)",
@@ -41,6 +44,13 @@ export function TopoMapView({ grid }: { grid: DemGrid }) {
     }
   }
 
+  /** Removes the generated topographic map. The grid, 3D model and boundary are kept. */
+  function clearMap() {
+    setResult(null);
+    setError("");
+  }
+
+  // Draw the map into the frame. The frame is only rendered while a map exists.
   useEffect(() => {
     const node = plotRef.current;
     if (!result || !node) return;
@@ -127,22 +137,25 @@ export function TopoMapView({ grid }: { grid: DemGrid }) {
           },
         ],
         {
-          height: 560,
+          autosize: true,
+          height: PLOT_HEIGHT,
           margin: { l: 60, r: 10, t: 10, b: 50 },
           paper_bgcolor: "rgba(0,0,0,0)",
           plot_bgcolor: "rgba(0,0,0,0)",
           font: { color: "#cfd8dc" },
-          xaxis: { title: { text: "East (m)" } },
-          yaxis: { title: { text: "North (m)" }, scaleanchor: "x", scaleratio: 1 },
+          xaxis: { title: { text: "East (m)" }, fixedrange: true },
+          yaxis: { title: { text: "North (m)" }, scaleanchor: "x", scaleratio: 1, fixedrange: true },
         },
-        { responsive: true, displaylogo: false },
+        { responsive: false, displaylogo: false },
       );
     })().catch(() => {
       if (!cancelled) setError("The topographic map could not be drawn.");
     });
 
+    // When the map is cleared or rebuilt, free the chart before its frame is removed.
     return () => {
       cancelled = true;
+      import("plotly.js-dist-min").then((module) => (module.default as any).purge(node));
     };
   }, [result, grid]);
 
@@ -159,6 +172,16 @@ export function TopoMapView({ grid }: { grid: DemGrid }) {
           {busy ? "Building…" : "Build topographic map"}
         </button>
 
+        <button
+          type="button"
+          className="secondary-button"
+          style={{ ...smallButton, ...dangerButton }}
+          onClick={clearMap}
+          disabled={!result && !error}
+        >
+          Clear map
+        </button>
+
         {result && (
           <span style={hint}>
             Contour interval {result.contour_interval_m} m · relief {result.relief_m} m · {result.min_m} m to{" "}
@@ -173,15 +196,21 @@ export function TopoMapView({ grid }: { grid: DemGrid }) {
         </div>
       )}
 
-      <div
-        ref={plotRef}
-        style={{
-          width: "100%",
-          border: "1px solid var(--border)",
-          borderRadius: 12,
-          display: result ? "block" : "none",
-        }}
-      />
+      {/* The frame exists only while a map is shown. When there is no map, nothing is drawn. */}
+      {result && (
+        <div
+          style={{
+            position: "relative",
+            width: "100%",
+            height: PLOT_HEIGHT,
+            overflow: "hidden",
+            border: "1px solid var(--border)",
+            borderRadius: 12,
+          }}
+        >
+          <div ref={plotRef} style={{ position: "absolute", inset: 0 }} />
+        </div>
+      )}
     </section>
   );
 }

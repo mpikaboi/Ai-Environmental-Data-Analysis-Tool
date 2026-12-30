@@ -2,7 +2,7 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { DemGrid } from "../../lib/demGrid";
 
 const MAX_SIDE = 300;
@@ -44,7 +44,13 @@ function thinned(grid: DemGrid) {
   return { x, y, z };
 }
 
-export function DemSurface3D({ grid }: { grid: DemGrid }) {
+type DemSurface3DProps = {
+  grid: DemGrid;
+  /** Shown between the model and the controls, for example the statistics cards. */
+  details?: ReactNode;
+};
+
+export function DemSurface3D({ grid, details }: DemSurface3DProps) {
   const plotRef = useRef<HTMLDivElement>(null);
   const [exaggeration, setExaggeration] = useState(2);
   const [contours, setContours] = useState(true);
@@ -129,7 +135,7 @@ export function DemSurface3D({ grid }: { grid: DemGrid }) {
         { responsive: false, displaylogo: false },
       );
     })().catch(() => {
-      /* the surface could not be drawn; the stats above still show the grid */
+      /* the surface could not be drawn; the details above still show the grid */
     });
 
     return () => {
@@ -151,8 +157,25 @@ export function DemSurface3D({ grid }: { grid: DemGrid }) {
   }
 
   return (
-    <section style={{ display: "grid", gap: 10 }}>
+    <section style={{ display: "grid", gap: 12 }}>
       <span style={smallLabel}>3D terrain viewer</span>
+
+      {/* The 3D model comes first. */}
+      <div
+        ref={plotRef}
+        style={{
+          height: 560,
+          width: "100%",
+          overflow: "hidden",
+          border: "1px solid var(--border)",
+          borderRadius: 12,
+        }}
+      />
+
+      {/* The details, such as the statistics cards, sit below the model. */}
+      {details}
+
+      {/* The controls sit below everything. */}
       <p style={hint}>Drag to rotate, scroll to zoom. Hover to read a height.</p>
 
       <div style={{ display: "flex", gap: 14, alignItems: "end", flexWrap: "wrap" }}>
@@ -181,17 +204,6 @@ export function DemSurface3D({ grid }: { grid: DemGrid }) {
           Relief {(maxZ - minZ).toFixed(1)} m · {minZ.toFixed(1)} m to {maxZ.toFixed(1)} m
         </span>
       </div>
-
-      <div
-        ref={plotRef}
-        style={{
-          height: 560,
-          width: "100%",
-          overflow: "hidden",
-          border: "1px solid var(--border)",
-          borderRadius: 12,
-        }}
-      />
     </section>
   );
 }

@@ -6,6 +6,20 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import type { DemGrid } from "../../lib/demGrid";
 import { runDrainage, type DrainageResult } from "../../lib/hydrology";
 
+const PLOT_HEIGHT = 460;
+
+// The same ramp as the 3D viewer, so the elevations read the same in both views.
+const EARTH_SCALE: [number, string][] = [
+  [0, "#2f7d4a"],
+  [0.3, "#8fc26a"],
+  [0.55, "#e4d08a"],
+  [0.75, "#b5803f"],
+  [1, "#f7f1e6"],
+];
+const CATCHMENT = "rgba(0,240,192,0.38)";
+const STREAM = "#1e90ff";
+const OUTLET = "#ffb84d";
+
 const smallLabel: CSSProperties = {
   color: "var(--muted)",
   fontSize: 9,
@@ -37,6 +51,25 @@ function nearestIndex(values: number[], target: number) {
     if (Math.abs(values[i] - target) < Math.abs(values[best] - target)) best = i;
   }
   return best;
+}
+
+/** Colour key above the plan view. Each item matches the colour used on the plot. */
+function Legend() {
+  const item = (colour: string, label: string) => (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+      <span style={{ width: 14, height: 14, borderRadius: 3, background: colour, border: "1px solid var(--border)" }} />
+      {label}
+    </span>
+  );
+
+  return (
+    <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "center" }}>
+      {item(CATCHMENT, "Catchment (drains to the outlet)")}
+      {item(STREAM, "Stream channels")}
+      {item(OUTLET, "Outlet")}
+      <span style={{ fontSize: 12, color: "var(--muted)" }}>Background: elevation (m)</span>
+    </div>
+  );
 }
 
 export function DrainagePanel({ grid }: { grid: DemGrid }) {
@@ -82,9 +115,10 @@ export function DrainagePanel({ grid }: { grid: DemGrid }) {
     }
   }
 
-  // Draw the catchment, the streams and the outlet on a plan view. Clicking chooses the outlet.
+  // Draw the plan view. Only the display changes here. The catchment, streams and outlet are the backend's results.
   useEffect(() => {
-    const node = plotRef.current;
+        // Plotly adds its own methods (on, removeAllListeners) to this element at runtime.
+    const node = plotRef.current as any;
     if (!result || !node) return;
 
     let cancelled = false;
@@ -106,6 +140,20 @@ export function DrainagePanel({ grid }: { grid: DemGrid }) {
       Plotly.react(
         node,
         [
+          // Elevation background. Hovering reads the position and height of any cell.
+          {
+            type: "heatmap",
+            x,
+            y,
+            z: grid.elevations,
+            colorscale: EARTH_SCALE,
+            zmin: grid.minElevation ?? undefined,
+            zmax: grid.maxElevation ?? undefined,
+            colorbar: { title: { text: "Elevation (m)" }, thickness: 14, len: 0.7 },
+            connectgaps: false,
+            hovertemplate: "East %{x:.0f} m<br>North %{y:.0f} m<br>Elevation %{z:.1f} m<extra></extra>",
+          },
+          // Catchment overlay: the cells that drain to the outlet.
           {
             type: "heatmap",
             x,
@@ -113,40 +161,49 @@ export function DrainagePanel({ grid }: { grid: DemGrid }) {
             z: result.catchment.mask,
             colorscale: [
               [0, "rgba(0,0,0,0)"],
-              [1, "rgba(0,240,192,0.35)"],
+              [1, CATCHMENT],
             ],
             showscale: false,
             hoverinfo: "skip",
           },
+          // Stream channels.
           {
             type: "scatter",
             mode: "lines",
             x: streamX,
             y: streamY,
-            line: { color: "#1e90ff", width: 2 },
+            line: { color: STREAM, width: 2 },
             hoverinfo: "skip",
           },
+          // Outlet.
           {
             type: "scatter",
             mode: "markers",
             x: [x[result.outlet.col]],
             y: [y[result.outlet.row]],
-            marker: { size: 12, color: "#ffb84d", line: { color: "#000", width: 1 } },
+            marker: { size: 12, color: OUTLET, line: { color: "#000", width: 1 } },
             customdata: [result.outlet.elevation],
             hovertemplate: "Outlet<br>Elevation %{customdata:.2f} m<extra></extra>",
           },
         ],
         {
-          height: 460,
+          // Fixed height, width from the frame. Equal scale on both axes, so the catchment is not stretched.
+          autosize: true,
+          height: PLOT_HEIGHT,
           margin: { l: 60, r: 10, t: 10, b: 50 },
           paper_bgcolor: "rgba(0,0,0,0)",
           plot_bgcolor: "rgba(0,0,0,0)",
           font: { color: "#cfd8dc" },
           showlegend: false,
-          xaxis: { title: { text: "East (m)" } },
-          yaxis: { title: { text: "North (m)" } },
+          xaxis: { title: { text: "East (m)" }, fixedrange: true },
+          yaxis: {
+            title: { text: "North (m)" },
+            scaleanchor: "x",
+            scaleratio: 1,
+            fixedrange: true,
+          },
         },
-        { responsive: true, displaylogo: false },
+        { responsive: false, displaylogo: false },
       );
 
       node.removeAllListeners?.("plotly_click");
@@ -169,8 +226,10 @@ export function DrainagePanel({ grid }: { grid: DemGrid }) {
       if (!cancelled) setError("The drainage plan could not be drawn.");
     });
 
+    // Free the plot before its frame is replaced or removed.
     return () => {
       cancelled = true;
+      import("plotly.js-dist-min").then((module) => (module.default as any).purge(node));
     };
   }, [result, grid]);
 
@@ -178,8 +237,8 @@ export function DrainagePanel({ grid }: { grid: DemGrid }) {
     <section style={{ display: "grid", gap: 12 }}>
       <span style={smallLabel}>Surface drainage</span>
       <p style={hint}>
-        Streams and catchments from the DEM above. Click the plan view to choose an outlet, or leave it automatic
-        (the lowest point on the boundary edge).
+        Streams and the catchment draining to an outlet, drawn over the elevation of the DEM above. Click inside the
+        boundary on the plan to choose the outlet, or leave it automatic (the lowest point on the boundary edge).
       </p>
 
       <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap" }}>
@@ -241,7 +300,21 @@ export function DrainagePanel({ grid }: { grid: DemGrid }) {
             </div>
           </div>
 
-          <div ref={plotRef} style={{ width: "100%", border: "1px solid var(--border)", borderRadius: 12 }} />
+          <Legend />
+
+          {/* Fixed frame, sized once. The plot cannot grow it. */}
+          <div
+            style={{
+              position: "relative",
+              width: "100%",
+              height: PLOT_HEIGHT,
+              overflow: "hidden",
+              border: "1px solid var(--border)",
+              borderRadius: 12,
+            }}
+          >
+            <div ref={plotRef} style={{ position: "absolute", inset: 0 }} />
+          </div>
 
           {result.notes.map((note) => (
             <p key={note} style={hint}>

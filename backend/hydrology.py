@@ -1,8 +1,8 @@
 """
 Surface drainage for a DEM grid: sink filling, flow accumulation, streams and catchment.
 
-The standard steps run in WhiteboxTools through the `whitebox` Python package. The catchment
-and stream lines are traced with NumPy from the filled grid.
+Sinks are filled with WhiteboxTools (the `whitebox` package). Flow routing, accumulation,
+streams and the catchment are computed with NumPy on the filled grid, using D8 steepest descent.
 
 Grid convention: arrays are [row, col], row 0 = south, col 0 = west, cell size in metres.
 """
@@ -92,6 +92,29 @@ def downstream_map(dem: np.ndarray) -> np.ndarray:
     return down
 
 
+def accumulate_flow(down: np.ndarray, elevation: np.ndarray) -> np.ndarray:
+    """
+    Number of cells draining through each cell, including itself (flow accumulation in cells).
+
+    Cells are passed from highest to lowest. Every cell's count is added to the cell it drains to.
+    Cells with no elevation have a count of 0.
+    """
+    valid = np.isfinite(elevation)
+    acc = valid.astype(np.int64)
+
+    # Highest first. Invalid cells go last, so they add nothing.
+    order = np.argsort(np.where(valid, -elevation, np.inf), kind="stable")
+
+    for index in order:
+        if not valid[index]:
+            continue
+        target = down[index]
+        if target >= 0:
+            acc[target] += acc[index]
+
+    return acc
+
+
 def catchment_mask(down: np.ndarray, outlet_index: int) -> np.ndarray:
     """Every cell that drains through the outlet, including the outlet itself."""
     upstream: list[list[int]] = [[] for _ in range(len(down))]
@@ -136,6 +159,30 @@ def choose_outlet(filled: np.ndarray, grid: np.ndarray, outlet: tuple[int, int] 
     return r, c, "automatic"
 
 
+def _check_whitebox(wbt) -> None:
+    """Confirms the WhiteboxTools program can run."""
+    try:
+        wbt.version()
+    except Exception as error:
+        raise RuntimeError(
+            "WhiteboxTools could not start. Reinstall it with: pip install --force-reinstall whitebox. "
+            "If an antivirus blocked it, allow the WhiteboxTools program in your antivirus settings. "
+            f"Detail: {type(error).__name__}: {error}"
+        ) from error
+
+
+def _run_step(name: str, status, output_path: str) -> None:
+    """Checks the fill step. Raises with the step name if it failed or wrote nothing."""
+    if status not in (0, None):
+        raise RuntimeError(f"WhiteboxTools step '{name}' failed (return code {status}).")
+
+    if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+        raise RuntimeError(
+            f"WhiteboxTools step '{name}' ran but wrote no output. "
+            "Check that the WhiteboxTools program is installed and not blocked."
+        )
+
+
 def run_surface_drainage(
     z_list: list[list[float | None]],
     cell: float,
@@ -161,8 +208,6 @@ def run_surface_drainage(
     with tempfile.TemporaryDirectory(prefix="drainage_") as work:
         dem_path = os.path.join(work, "dem.asc")
         filled_path = os.path.join(work, "filled.asc")
-        accum_path = os.path.join(work, "accum.asc")
-        streams_path = os.path.join(work, "streams.asc")
 
         write_asc(dem_path, grid, cell)
 
@@ -170,18 +215,15 @@ def run_surface_drainage(
         wbt.set_working_dir(work)
         wbt.set_verbose_mode(False)
 
-        wbt.fill_depressions(dem_path, filled_path)
-        wbt.d8_flow_accumulation(filled_path, accum_path, out_type="cells")
-        wbt.extract_streams(accum_path, streams_path, threshold)
-
-        for path in (filled_path, accum_path, streams_path):
-            if not os.path.exists(path):
-                raise RuntimeError("WhiteboxTools did not produce its output. Check the whitebox installation.")
+        _check_whitebox(wbt)
+        _run_step("fill depressions", wbt.fill_depressions(dem_path, filled_path), filled_path)
 
         filled = read_asc(filled_path)
-        is_stream = np.nan_to_num(read_asc(streams_path)) > 0
 
     down = downstream_map(filled)
+    acc = accumulate_flow(down, filled.ravel()).reshape(rows, cols)
+
+    is_stream = (acc >= threshold) & np.isfinite(filled)
     r, c, mode = choose_outlet(filled, grid, outlet)
     mask = catchment_mask(down, r * cols + c).reshape(rows, cols)
 
@@ -214,7 +256,7 @@ def run_surface_drainage(
         notes.append("No stream reached the threshold. Try a smaller minimum drainage area.")
 
     return {
-        "method": "WhiteboxTools: fill depressions, D8 flow accumulation, stream extraction. Catchment traced on D8 flow directions.",
+        "method": "WhiteboxTools fill depressions, then D8 flow routing, accumulation and stream threshold in NumPy. Catchment traced on the same flow directions.",
         "cell_m": cell,
         "threshold_cells": threshold,
         "threshold_m2": threshold * cell * cell,

@@ -53,6 +53,20 @@ type Layout = {
   rows: number;
 };
 
+/**
+ * Smallest and largest value in a list, found with a loop.
+ * Math.min(...list) fails on large lists because every value becomes a function argument.
+ */
+function minMax(values: number[]): { min: number; max: number } {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const value of values) {
+    if (value < min) min = value;
+    if (value > max) max = value;
+  }
+  return { min, max };
+}
+
 function gridLayout(ring: LonLat[], spacing: number): Layout {
   const lat0 = ring.reduce((sum, p) => sum + p[1], 0) / ring.length;
   const ky = (Math.PI / 180) * EARTH_RADIUS_M;
@@ -61,10 +75,12 @@ function gridLayout(ring: LonLat[], spacing: number): Layout {
 
   const xs = xy.map((p) => p[0]);
   const ys = xy.map((p) => p[1]);
-  const minX = Math.min(...xs);
-  const minY = Math.min(...ys);
-  const cols = Math.floor((Math.max(...xs) - minX) / spacing) + 1;
-  const rows = Math.floor((Math.max(...ys) - minY) / spacing) + 1;
+  const xRange = minMax(xs);
+  const yRange = minMax(ys);
+  const minX = xRange.min;
+  const minY = yRange.min;
+  const cols = Math.floor((xRange.max - minX) / spacing) + 1;
+  const rows = Math.floor((yRange.max - minY) / spacing) + 1;
 
   return { kx, ky, xy, minX, minY, cols, rows };
 }
@@ -163,7 +179,7 @@ export async function generateDemGrid(
     const batch = pending.slice(start, start + SAMPLE_BATCH);
     const heights = await sampler(batch.map((item) => ({ lon: lonAt(item.col), lat: latAt(item.row) })));
 
-       batch.forEach((item, i) => {
+    batch.forEach((item, i) => {
       const h = heights[i];
       const valid = h !== null && h !== undefined && Number.isFinite(h) && h >= MIN_VALID_M && h <= MAX_VALID_M;
       elevations[item.row][item.col] = valid ? h : null;
@@ -172,12 +188,12 @@ export async function generateDemGrid(
     onProgress(Math.min(start + SAMPLE_BATCH, pending.length), pending.length);
   }
 
-
-    if (!elevations.some((row) => row.some((value) => value !== null))) {
+  if (!elevations.some((row) => row.some((value) => value !== null))) {
     throw new Error(
       "No valid heights were found inside the boundary. Check the elevation source and that the boundary lies within its data.",
     );
   }
+
   const points: GridPoint[] = [];
   for (const item of pending) {
     const elevation = elevations[item.row][item.col];
@@ -194,8 +210,11 @@ export async function generateDemGrid(
     });
   }
 
+  // Loops, not Math.min(...values), so the grid can hold any number of points.
   const values = points.map((p) => p.elevation);
-  const mean = values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
+  let sum = 0;
+  for (const value of values) sum += value;
+  const range = values.length ? minMax(values) : null;
 
   return {
     spacing,
@@ -208,8 +227,8 @@ export async function generateDemGrid(
     measuredSpacingM,
     perimeterM: ringPerimeterM(Cesium, ring),
     areaM2: ringAreaM2(ring),
-    minElevation: values.length ? Math.min(...values) : null,
-    maxElevation: values.length ? Math.max(...values) : null,
-    meanElevation: mean,
+    minElevation: range ? range.min : null,
+    maxElevation: range ? range.max : null,
+    meanElevation: values.length ? sum / values.length : null,
   };
 }

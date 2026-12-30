@@ -20,6 +20,7 @@ import { DrainagePanel } from "./DrainagePanel";
 import { DemSurface3D } from "./DemSurface3D";
 import { TopoMapView } from "./TopoMapView";
 import { KmlLayerList } from "./KmlLayerList";
+import { loadGlobeSource } from "../../lib/geoFiles";
 
 export type SharedKmlLayer = {
   id: string;
@@ -192,11 +193,7 @@ export function DemGridView({ layers, onToggleTerrainLayer, onZoomLayer, onRemov
 
       kmlLoadingRef.current.add(layer.id);
 
-      Cesium.KmlDataSource.load(layer.file, {
-        camera: viewer.scene.camera,
-        canvas: viewer.scene.canvas,
-        clampToGround: true,
-      })
+            loadGlobeSource(Cesium, viewer, layer.file)
         .then(async (source: any) => {
           kmlLoadingRef.current.delete(layer.id);
 
@@ -287,6 +284,43 @@ export function DemGridView({ layers, onToggleTerrainLayer, onZoomLayer, onRemov
     }
   }, [points, closed, ready]);
 
+    // Zooms the lower globe to a layer. If the layer is not on the lower globe yet, it is loaded there first.
+  async function zoomLower(layer: SharedKmlLayer) {
+    const viewer = viewerRef.current;
+    const Cesium = cesiumRef.current;
+    if (!viewer || !Cesium) return;
+
+    let source = kmlSourcesRef.current.get(layer.id);
+
+    if (!source) {
+      // Another load of this layer is already running, so do not start a second one.
+      if (kmlLoadingRef.current.has(layer.id)) return;
+
+      kmlLoadingRef.current.add(layer.id);
+
+      try {
+        source = await loadGlobeSource(Cesium, viewer, layer.file);
+        await viewer.dataSources.add(source);
+        source.show = layer.visibleTerrain;
+        kmlSourcesRef.current.set(layer.id, source);
+      } catch {
+        setError(`${layer.name} could not be shown on the lower globe.`);
+        return;
+      } finally {
+        kmlLoadingRef.current.delete(layer.id);
+      }
+    }
+
+        // Look straight down at the layer (pitch -90°), so boundaries can be drawn accurately.
+    viewer.flyTo(source, {
+      offset: new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-90), 0),
+      duration: 1.5,
+    });
+  }
+    /** Returns the lower globe to its original whole-globe view. Boundaries and layers are kept. */
+  function resetLowerView() {
+    viewerRef.current?.camera.flyHome(1.5);
+  }
   function startBoundary() {
     pointsRef.current = [];
     setPoints([]);
@@ -404,7 +438,7 @@ export function DemGridView({ layers, onToggleTerrainLayer, onZoomLayer, onRemov
     URL.revokeObjectURL(url);
   }
 
-  // Elevation source block, full width under the map row.
+  // Elevation source block. Sits on the same line as grid spacing, below both visualizations.
   const elevationBlock = (
     <div style={{ ...card, gap: 10, alignContent: "start" }}>
       <span style={smallLabel}>Elevation source</span>
@@ -467,7 +501,7 @@ export function DemGridView({ layers, onToggleTerrainLayer, onZoomLayer, onRemov
     </div>
   );
 
-  // Grid spacing and Generate, in the same row as the map.
+  // Grid spacing and Generate. Sits on the same line as the elevation source.
   const gridSpacingBlock = (
     <div style={{ ...card, gap: 10, alignContent: "start" }}>
       <span style={smallLabel}>Grid spacing</span>
@@ -516,6 +550,35 @@ export function DemGridView({ layers, onToggleTerrainLayer, onZoomLayer, onRemov
       )}
     </div>
   );
+    // The statistics cards for a generated grid. They sit between the 3D model and its controls.
+  const statsCards = grid ? (
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 10 }}>
+      <div style={card}>
+        <span style={smallLabel}>Area</span>
+        <strong>{fmtArea(grid.areaM2)}</strong>
+      </div>
+      <div style={card}>
+        <span style={smallLabel}>Perimeter</span>
+        <strong>{fmtMetres(grid.perimeterM)}</strong>
+      </div>
+      <div style={card}>
+        <span style={smallLabel}>Grid</span>
+        <strong>
+          {grid.cols} × {grid.rows} · {grid.points.length.toLocaleString()} points with data
+        </strong>
+      </div>
+      <div style={card}>
+        <span style={smallLabel}>Measured spacing</span>
+        <strong>{grid.measuredSpacingM.toFixed(2)} m (requested {grid.spacing} m)</strong>
+      </div>
+      <div style={card}>
+        <span style={smallLabel}>Elevation min / mean / max</span>
+        <strong>
+          {fmtElev(grid.minElevation)} / {fmtElev(grid.meanElevation)} / {fmtElev(grid.maxElevation)}
+        </strong>
+      </div>
+    </div>
+  ) : null;
 
   return (
     <section style={{ display: "grid", gap: 12 }}>
@@ -526,7 +589,7 @@ export function DemGridView({ layers, onToggleTerrainLayer, onZoomLayer, onRemov
         </p>
       </div>
 
-      {/* Row 1: boundary tools, with the shared KML layers on the same line. */}
+      {/* Boundary tools, with the shared KML layers on the same line. */}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
         <button
           type="button"
@@ -543,6 +606,9 @@ export function DemGridView({ layers, onToggleTerrainLayer, onZoomLayer, onRemov
         <button type="button" className="secondary-button" style={smallButton} onClick={finishBoundary} disabled={!drawing}>
           Finish boundary
         </button>
+                <button type="button" className="secondary-button" style={smallButton} onClick={resetLowerView} disabled={!ready}>
+          Reset view
+        </button>
         <button type="button" className="secondary-button" style={{ ...smallButton, ...dangerButton }} onClick={clearAll}>
           Clear
         </button>
@@ -554,31 +620,45 @@ export function DemGridView({ layers, onToggleTerrainLayer, onZoomLayer, onRemov
           <KmlLayerList
             layers={layers}
             onToggle={onToggleTerrainLayer}
-            onZoom={onZoomLayer}
+            onZoom={zoomLower}
             onRemove={onRemoveLayer}
           />
         </div>
       </div>
 
-      {/* Row 2: the boundary map, with grid spacing and Generate on the same plane. */}
-      <div
+      {/* Visualizations. The globe is full width until a grid exists, then it halves and the 3D model sits beside it. */}
+            <div
         style={{
           display: "grid",
-          gridTemplateColumns: "minmax(0, 1fr) 260px",
+          gridTemplateColumns: grid ? "minmax(0, 1fr) minmax(0, 1fr)" : "minmax(0, 1fr)",
           gap: 12,
-          alignItems: "start",
+          alignItems: "stretch",
           minWidth: 0,
         }}
       >
-        <div
-          ref={hostRef}
-          style={{ height: 460, borderRadius: 12, overflow: "hidden", border: "1px solid var(--border)", minWidth: 0 }}
-        />
-        {gridSpacingBlock}
+        {/* The globe fills the height of its row, so it reaches the elevation source row when a grid exists.
+            The map keeps the same place in the tree, so the Cesium viewer is never remounted. */}
+        <div style={{ position: "relative", minHeight: 460, minWidth: 0 }}>
+          <div
+            ref={hostRef}
+            style={{
+              position: "absolute",
+              inset: 0,
+              borderRadius: 12,
+              overflow: "hidden",
+              border: "1px solid var(--border)",
+            }}
+          />
+        </div>
+
+        {grid && <DemSurface3D grid={grid} details={statsCards} />}
       </div>
 
-      {/* Row 3: elevation source. */}
-      {elevationBlock}
+      {/* Elevation source and grid spacing, on one line below both visualizations. */}
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 12, alignItems: "start" }}>
+        {elevationBlock}
+        {gridSpacingBlock}
+      </div>
 
       {error && (
         <div className="inline-error" role="alert">
@@ -588,36 +668,6 @@ export function DemGridView({ layers, onToggleTerrainLayer, onZoomLayer, onRemov
 
       {grid && (
         <>
-          {/* Row 4: the statistics, with the 3D terrain viewer directly below them. */}
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
-            <div style={card}>
-              <span style={smallLabel}>Area</span>
-              <strong>{fmtArea(grid.areaM2)}</strong>
-            </div>
-            <div style={card}>
-              <span style={smallLabel}>Perimeter</span>
-              <strong>{fmtMetres(grid.perimeterM)}</strong>
-            </div>
-            <div style={card}>
-              <span style={smallLabel}>Grid</span>
-              <strong>
-                {grid.cols} × {grid.rows} · {grid.points.length.toLocaleString()} points with data
-              </strong>
-            </div>
-            <div style={card}>
-              <span style={smallLabel}>Measured spacing</span>
-              <strong>{grid.measuredSpacingM.toFixed(2)} m (requested {grid.spacing} m)</strong>
-            </div>
-            <div style={card}>
-              <span style={smallLabel}>Elevation min / mean / max</span>
-              <strong>
-                {fmtElev(grid.minElevation)} / {fmtElev(grid.meanElevation)} / {fmtElev(grid.maxElevation)}
-              </strong>
-            </div>
-          </div>
-
-          <DemSurface3D grid={grid} />
-
           <TopoMapView grid={grid} />
           <DrainagePanel grid={grid} />
 
