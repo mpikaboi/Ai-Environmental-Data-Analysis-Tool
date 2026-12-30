@@ -6,6 +6,36 @@ The application is built around a clear separation of responsibilities: **Python
 
 > The repository still contains some legacy geological and geoscience utilities (including KML/KMZ analysis, coordinate conversion and a formula library). The current product direction is broader environmental and scientific data analysis; these utilities remain part of the codebase.
 
+## Screenshots
+
+<table>
+<tr>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (1)" width="100%" alt="Overview"><br><sub>Overview of the workspace.</sub></td>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (2)" width="100%" alt="DEM Generator"><br><sub>Auto DEM Generator from any boundary.</sub></td>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (3)" width="100%" alt="Catchment Generator"><br><sub>Catchment Generator.</sub></td>
+</tr>
+<tr>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (4)" width="100%" alt="AI analytics"><br><sub>AI-assisted analytics with access to Data Explorer.</sub></td>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (5)" width="100%" alt="Interactive 2D contour chart"><br><sub>Interactive 2D contour chart.</sub></td>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (6)" width="100%" alt="Analytics Studio"><br><sub>Analytics Studio.</sub></td>
+</tr>
+<tr>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (7)" width="100%" alt="Ai Analyst chatbot section"><br><sub>Ai Analyst chatbot section.</sub></td>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (8)" width="100%" alt="Data Explorer"><br><sub>Data Explorer.</sub></td>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (9)" width="100%" alt="Reports Section"><br><sub>Reports Section.</sub></td>
+</tr>
+<tr>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (10)" width="100%" alt="Projects Section"><br><sub>Projects Section.</sub></td>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (11)" width="100%" alt="Ai chat upload from device"><br><sub>Ai chat upload from device.</sub></td>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (12)" width="100%" alt="Ai chat load from files"><br><sub>Ai chat load from files.</sub></td>
+</tr>
+<tr>
+<td width="33%" align="center"><img src="docs/images/Ai Environmental analyses tool thumbnail  (13)" width="100%" alt="Topographic map generator"><br><sub>Topographic map generator.</sub></td>
+<td width="33%"></td>
+<td width="33%"></td>
+</tr>
+</table>
+
 ## Current capabilities
 
 ### AI-assisted analysis and document handling
